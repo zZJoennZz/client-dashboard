@@ -3,6 +3,7 @@ import DashboardLayout from './layouts/DashboardLayout';
 import Overview from './pages/Overview';
 import BusinessProfile from './pages/BusinessProfile';
 import Membership from './pages/Membership';
+import Addons from './pages/Addons';
 import Reports from './pages/Reports';
 import Events from './pages/Events';
 import Resources from './pages/Resources';
@@ -15,6 +16,7 @@ const pages = {
     overview: { title: 'Overview', component: Overview },
     business: { title: 'Business profile', component: BusinessProfile },
     membership: { title: 'Membership', component: Membership },
+    addons: { title: 'Add-ons & products', component: Addons },
     reports: { title: 'Reports', component: Reports },
     events: { title: 'Events', component: Events },
     resources: { title: 'How-To Library', component: Resources },

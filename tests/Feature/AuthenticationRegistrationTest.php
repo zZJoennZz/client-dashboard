@@ -20,7 +20,7 @@ class AuthenticationRegistrationTest extends TestCase
         $this->get(route('register'))
             ->assertOk()
             ->assertViewIs('auth.register')
-            ->assertSee('Stripe checkout will be added here later.')
+            ->assertSee('Stripe checkout')
             ->assertSee('<select id="category" name="category" required', false)
             ->assertSee('Arts &amp; Entertainment', false)
             ->assertSee('Other</option>', false)

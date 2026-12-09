@@ -25,7 +25,7 @@
                 <div class="aspect-[4/3] overflow-hidden rounded-[2rem] bg-[var(--rr-accent-light)] p-5 shadow-xl shadow-[var(--rr-primary)]/10 sm:p-8">
                     <div class="relative flex h-full items-end overflow-hidden rounded-[1.4rem]">
                         <!-- Image from Laravel Storage -->
-                        <img src="{{ asset('storage/img/Hero Section.jpg') }}" alt="Local landscape and community" class="absolute inset-0 h-full w-full object-cover">
+                        <img src="{{ asset('storage/img/A house with a water wheel beside it.jpg') }}" alt="A house with a water wheel beside it" class="absolute inset-0 h-full w-full object-cover">
                         
                         
                     </div>
@@ -63,14 +63,22 @@
                 <a href="{{ route('benefits') }}" class="mt-6 inline-flex min-h-11 items-center gap-2 rounded-sm text-sm font-bold text-[var(--rr-primary)] underline decoration-[var(--rr-highlight)] decoration-2 underline-offset-4 hover:text-[var(--rr-highlight-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--rr-highlight)]">Discover member benefits <span aria-hidden="true">→</span></a>
             </div>
         </div>
-        <div class="mt-14 grid gap-4 sm:grid-cols-3">
-            @foreach ([['01', 'Be found', 'Give local neighbors another way to discover the work and services you offer.'], ['02', 'Find your people', 'Build relationships with fellow owners, makers, and community partners.'], ['03', 'Grow with purpose', 'Be part of a more connected and resilient local economy.']] as [$number, $title, $copy])
-                <article class="rounded-3xl border border-[var(--rr-border)] bg-white/65 p-7">
-                    <span class="text-xs font-bold tracking-[0.16em] text-[var(--rr-highlight)]">{{ $number }}</span>
-                    <h3 class="mt-8 text-xl font-semibold tracking-tight">{{ $title }}</h3>
-                    <p class="mt-3 text-sm leading-6 text-[var(--rr-neutral-mid)]">{{ $copy }}</p>
-                </article>
-            @endforeach
+        <div class="mt-14 grid items-stretch gap-8 lg:grid-cols-[0.8fr_1.2fr] lg:gap-12">
+            <figure class="mx-auto w-full max-w-sm overflow-hidden rounded-[2rem] bg-[var(--rr-accent-light)] p-3 shadow-xl shadow-[var(--rr-primary)]/10 sm:p-4 lg:mx-0 lg:max-w-none">
+                <div class="aspect-[4/5] overflow-hidden rounded-[1.4rem]">
+                    <img src="{{ asset('storage/img/An aerial shot of the neighborhood.jpg') }}" alt="An aerial shot of the neighborhood" loading="lazy" class="h-full w-full object-cover">
+                </div>
+            </figure>
+
+            <div class="grid gap-4 sm:grid-cols-3 lg:grid-cols-1 lg:grid-rows-3">
+                @foreach ([['01', 'Be found', 'Give local neighbors another way to discover the work and services you offer.'], ['02', 'Find your people', 'Build relationships with fellow owners, makers, and community partners.'], ['03', 'Grow with purpose', 'Be part of a more connected and resilient local economy.']] as [$number, $title, $copy])
+                    <article class="rounded-3xl border border-[var(--rr-border)] bg-white/65 p-7">
+                        <span class="text-xs font-bold tracking-[0.16em] text-[var(--rr-highlight)]">{{ $number }}</span>
+                        <h3 class="mt-4 text-xl font-semibold tracking-tight lg:mt-5">{{ $title }}</h3>
+                        <p class="mt-3 text-sm leading-6 text-[var(--rr-neutral-mid)]">{{ $copy }}</p>
+                    </article>
+                @endforeach
+            </div>
         </div>
     </section>
 
@@ -158,14 +166,19 @@
     </section>
 
     <section class="mx-auto max-w-7xl px-5 py-20 sm:px-8 sm:py-24">
-        <div class="overflow-hidden rounded-[2rem] bg-[var(--rr-primary)] px-7 py-12 text-[var(--rr-background)] sm:px-12 sm:py-16">
-            <div class="grid items-center gap-8 md:grid-cols-[1fr_auto]">
-                <div>
+        <div class="overflow-hidden rounded-[2rem] bg-[var(--rr-primary)] text-[var(--rr-background)]">
+            <div class="grid items-stretch md:grid-cols-[1.1fr_0.9fr]">
+                <div class="order-2 px-7 py-12 sm:px-12 sm:py-16 md:order-1">
                     <p class="text-xs font-bold uppercase tracking-[0.18em] text-[var(--rr-accent-light)]">Argyle is better together</p>
                     <h2 class="mt-4 max-w-2xl text-4xl font-semibold leading-tight tracking-[-0.04em] sm:text-5xl">Your next chapter can start right here.</h2>
                     <p class="mt-4 max-w-xl leading-7 text-[var(--rr-accent-light)]">Join a community that believes Argyle's future is built by the businesses already calling it home.</p>
+                    <a href="{{ route('register') }}" class="mt-8 inline-flex w-fit rounded-full bg-[var(--rr-accent-light)] px-6 py-3.5 text-sm font-bold text-[var(--rr-neutral-dark)] transition hover:bg-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-accent-light)]">Join the community <span class="ml-2" aria-hidden="true">→</span></a>
                 </div>
-                <a href="{{ route('register') }}" class="w-fit rounded-full bg-[var(--rr-accent-light)] px-6 py-3.5 text-sm font-bold text-[var(--rr-neutral-dark)] transition hover:bg-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-accent-light)]">Join the community <span aria-hidden="true">→</span></a>
+                <div class="order-1 p-3 sm:p-4 md:order-2 md:pl-0">
+                    <div class="h-96 overflow-hidden rounded-[1.4rem] md:h-full md:min-h-[28rem]">
+                        <img src="{{ asset('storage/img/Pecan Square Amenities First Choice.jpg') }}" alt="Pecan Square Amenities First Choice.jpg" loading="lazy" class="h-full w-full object-cover object-[center_30%]">
+                    </div>
+                </div>
             </div>
         </div>
     </section>

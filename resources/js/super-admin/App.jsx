@@ -5,6 +5,7 @@ import PlatformSettings from './PlatformSettings';
 import AccountEditor from './AccountEditor';
 import AccessRoleManager from './AccessRoleManager';
 import SearchableBusinessSelect from '../components/SearchableBusinessSelect';
+import AddonProducts from './AddonProducts';
 
 const navigation = [
     ['overview', 'Overview'],
@@ -68,9 +69,9 @@ async function requestJson(url, options = {}) {
 }
 
 export default function App({
-    overviewUrl, engagementUrl, settingsUrl, settingsUpdateUrl, businessesUrl, accountsUrl, workspaceUrl, loginUrl,
+    overviewUrl, engagementUrl, settingsUrl, settingsUpdateUrl, membershipPlansUrl, businessesUrl, accountsUrl, workspaceUrl, loginUrl,
     membershipsUrl, resourcesUrl, reportsUrl, eventsUrl, marketingUrl, accessRolesUrl,
-    servicesUrl, ordersUrl, announcementsUrl, exportUrl,
+    servicesUrl, ordersUrl, addonProductsUrl, addonQuotesUrl, announcementsUrl, exportUrl,
     moduleAccess, roleLabel, canManageSystemRoles,
 }) {
     const [section, setSection] = useState(() => sectionFromPath(window.location.pathname));
@@ -141,7 +142,7 @@ export default function App({
                 <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 sm:py-8 lg:px-10">
                     {section === 'overview' && <Overview url={overviewUrl} requestJson={requestJson} />}
                     {section === 'engagement' && <Engagement url={engagementUrl} requestJson={requestJson} />}
-                    {section === 'settings' && <PlatformSettings url={settingsUrl} updateUrl={settingsUpdateUrl} requestJson={requestJson} />}
+                    {section === 'settings' && <PlatformSettings url={settingsUrl} updateUrl={settingsUpdateUrl} membershipPlansUrl={membershipPlansUrl} requestJson={requestJson} />}
                     {section === 'businesses' && <Businesses url={businessesUrl} requestJson={requestJson} />}
                     {section === 'accounts' && <Accounts
                         url={accountsUrl}
@@ -177,6 +178,9 @@ export default function App({
                     )}
                     {section === 'orders' && <AdminWorkflows key="orders" section="orders" workspaceUrl={workspaceUrl} urls={{ orders: ordersUrl }} exportUrl={exportUrl} />}
                     {section === 'orders' && <AdminWorkflows key="services" section="services" workspaceUrl={workspaceUrl} urls={{ services: servicesUrl }} exportUrl={exportUrl} />}
+                    {section === 'orders' && canManageSystemRoles && (
+                        <AddonProducts productsUrl={addonProductsUrl} quotesUrl={addonQuotesUrl} canManage={canManageSystemRoles} />
+                    )}
                     {section && !availableSections.has(section) && <PlannedSection title={title} />}
                     <footer className="border-t border-[var(--rr-border)] pt-4 text-xs leading-5 text-[var(--rr-neutral-mid)]">
                         Hello.
@@ -944,7 +948,7 @@ const listColumns = {
     marketing: [['title', 'Promotion'], ['promotion_type', 'Type'], ['platforms', 'Platforms'], ['status', 'Status'], ['scheduled_at', 'Scheduled'], ['description', 'Description']],
     orders: [['order_number', 'Order'], ['business_name', 'Business'], ['member_name', 'Member'], ['status', 'Order status'], ['payment_status', 'Payment status'], ['total', 'Total'], ['submitted_at', 'Submitted']],
     services: [['name', 'Service'], ['price', 'Price'], ['status', 'Status'], ['featured', 'Featured'], ['deleted', 'Archived']],
-    billing: [['order_number', 'Order'], ['business_name', 'Business'], ['amount', 'Amount'], ['currency', 'Currency'], ['payment_date', 'Payment date'], ['method', 'Method'], ['status', 'Status'], ['recorded_by', 'Recorded by']],
+    billing: [['business_name', 'Business'], ['type', 'Type'], ['gross_amount', 'Gross'], ['fee_amount', 'Stripe fees'], ['net_amount', 'Net'], ['currency', 'Currency'], ['payment_intent_id', 'Payment ID'], ['subscription_id', 'Subscription ID'], ['status', 'Status'], ['payment_date', 'Payment date']],
     analytics: [['business_name', 'Business'], ['metric_type', 'Metric'], ['value', 'Reported value'], ['unit', 'Unit'], ['period_start', 'Period start'], ['period_end', 'Period end'], ['source', 'Source']],
     audit: [['actor', 'Actor'], ['action', 'Action'], ['record_type', 'Record'], ['record_id', 'Record ID'], ['created_at', 'Date']],
 };
@@ -966,7 +970,7 @@ function WorkspaceList({ section, url, requestJson, title }) {
         marketing: 'Platform-wide promotions and their scheduled or completed status.',
         orders: 'Existing order records and historical item prices. Fulfillment updates are not implemented here.',
         services: 'Current and archived service catalog entries. Editing the catalog is not implemented here.',
-        billing: 'Recorded order payments only. Membership payment transactions are not available in the current schema.',
+        billing: 'Stripe subscription and add-on transactions recorded in the central ledger, including gross/net amounts, fees, refunds, payment IDs, invoice IDs, and subscription IDs.',
         analytics: 'Reported business metrics with their original period and source. Values are not independently verified.',
         audit: 'Recent administrative and system audit entries.',
     };
@@ -980,7 +984,7 @@ function WorkspaceList({ section, url, requestJson, title }) {
             <Panel>
                 <form onSubmit={(event) => { event.preventDefault(); setFilters((current) => ({ ...current, search: searchInput.trim(), page: 1 })); }} className="grid gap-3 sm:grid-cols-4">
                     <label className="text-xs font-semibold">Search<input className={`${inputClass} mt-1`} value={searchInput} onChange={(event) => setSearchInput(event.target.value)} /></label>
-                    <label className="text-xs font-semibold">Status<select className={`${inputClass} mt-1`} value={filters.status} onChange={(event) => setFilters((current) => ({ ...current, status: event.target.value, page: 1 }))}><option value="">All statuses</option>{(section === 'billing' ? ['confirmed', 'pending', 'failed', 'reversed'] : []).map((status) => <option key={status}>{status}</option>)}</select></label>
+                    <label className="text-xs font-semibold">Status<select className={`${inputClass} mt-1`} value={filters.status} onChange={(event) => setFilters((current) => ({ ...current, status: event.target.value, page: 1 }))}><option value="">All statuses</option>{(section === 'billing' ? ['pending', 'succeeded', 'failed', 'refunded'] : []).map((status) => <option key={status}>{status}</option>)}</select></label>
                     {showBusinessFilter && <SearchableBusinessSelect
                         label="Business filter"
                         businesses={data.business_options ?? []}

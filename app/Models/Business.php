@@ -63,6 +63,7 @@ class Business extends Model
         'published_at',
         'notes',
         'settings',
+        'stripe_customer_id',
     ];
 
     protected $casts = [
@@ -102,6 +103,16 @@ class Business extends Model
     public function memberships(): HasMany
     {
         return $this->hasMany(Membership::class, 'business_id');
+    }
+
+    public function memberAddons(): HasMany
+    {
+        return $this->hasMany(MemberAddon::class, 'member_id');
+    }
+
+    public function transactions(): HasMany
+    {
+        return $this->hasMany(Transaction::class, 'member_id');
     }
 
     public function reports(): HasMany

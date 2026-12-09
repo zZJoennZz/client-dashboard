@@ -20,12 +20,16 @@ class MembershipPlanFactory extends Factory
             'name' => ucfirst($name),
             'slug' => fake()->unique()->slug(2),
             'description' => fake()->sentence(),
+            'features' => ['Local directory listing', 'Community newsletter feature'],
             'price' => 59.00,
+            'monthly_price' => 59.00,
+            'yearly_price' => 590.00,
             'currency' => 'USD',
-            'billing_interval' => 'monthly',
+            'billing_interval' => 'month',
             'is_active' => true,
             'is_default' => false,
             'trial_days' => 0,
+            'lock_in_months' => 0,
             'sort_order' => 0,
         ];
     }

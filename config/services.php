@@ -35,6 +35,12 @@ return [
         ],
     ],
 
-    'gemini' => [ 'key' => env('GEMINI_API_KEY'), 'model' => env('GEMINI_MODEL'), 'timeout' => 120, ]
+    'gemini' => [ 'key' => env('GEMINI_API_KEY'), 'model' => env('GEMINI_MODEL'), 'timeout' => 120, ],
+
+    'stripe' => [
+        'key' => env('STRIPE_PUBLISHABLE_KEY'),
+        'secret' => env('STRIPE_SECRET_KEY'),
+        'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),
+    ],
 
 ];

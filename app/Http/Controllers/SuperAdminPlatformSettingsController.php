@@ -14,8 +14,16 @@ class SuperAdminPlatformSettingsController extends Controller
 {
     public function show(): JsonResponse
     {
+        $plans = MembershipPlan::query()
+            ->orderBy('sort_order')
+            ->orderBy('id')
+            ->get()
+            ->map(fn (MembershipPlan $plan): array => $plan->toTierArray())
+            ->values();
+
         return response()->json([
             'membership_pricing' => $this->membershipPricing(),
+            'membership_plans' => $plans,
             'website_content' => [
                 'status' => 'planned',
                 'description' => 'Editing public page content will be added in a later phase.',
@@ -47,12 +55,15 @@ class SuperAdminPlatformSettingsController extends Controller
 
             $slug = 'platform-membership-'.substr(sha1(json_encode($updated, JSON_THROW_ON_ERROR)), 0, 24);
             MembershipPlan::query()->where('is_default', true)->update(['is_default' => false]);
+            $price = $updated['amount'] ?? 0;
             MembershipPlan::query()->updateOrCreate(
                 ['slug' => $slug],
                 [
                     'name' => 'The Argyle Buzz Membership',
-                    'description' => 'Platform-configured membership pricing. Registration payment status remains simulated; no payment is collected.',
-                    'price' => $updated['amount'] ?? 0,
+                    'description' => 'Platform-configured membership pricing.',
+                    'price' => $price,
+                    'monthly_price' => $updated['period'] === 'month' ? $price : null,
+                    'yearly_price' => $updated['period'] === 'year' ? $price : null,
                     'currency' => 'USD',
                     'billing_interval' => $updated['period'],
                     'is_active' => true,

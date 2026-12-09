@@ -21,6 +21,8 @@ class Service extends Model
         'status',
         'is_featured',
         'sort_order',
+        'stripe_product_id',
+        'stripe_price_id',
     ];
 
     protected $casts = [

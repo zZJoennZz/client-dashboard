@@ -211,9 +211,9 @@ MAIL_FROM_NAME="${APP_NAME}"
 # Sanctum (React → API auth)
 SANCTUM_STATEFUL_DOMAINS=localhost:8000
 
-# Stripe (subscriptions + upsells)
-STRIPE_KEY=pk_test_...
-STRIPE_SECRET=sk_test_...
+# Stripe (memberships + add-ons)
+STRIPE_PUBLISHABLE_KEY=pk_test_...
+STRIPE_SECRET_KEY=sk_test_...
 STRIPE_WEBHOOK_SECRET=whsec_...
 
 # Membership
@@ -368,15 +368,19 @@ php artisan db:seed --class=RoleSeeder
 ## Key Integrations
 
 ### Stripe
-- **Subscriptions** — $200/month recurring membership (Stripe Checkout Sessions)
-- **One-time payments** — upsell purchases (Google Ads, video promos, boosts)
-- **Customer Portal** — members update payment methods and cancel via Stripe's hosted portal
-- **Webhooks** — update `subscriptions` and `orders` on payment success/failure
+- **Membership subscriptions** — monthly or yearly membership plans through Stripe Checkout
+- **Add-on products** — one-time payments, recurring monthly subscriptions, setup fees, and quote-based purchases
+- **Transaction ledger** — Stripe subscription invoices and add-on payments are recorded in `transactions`
+- **Webhooks** — payment success/failure, subscription changes, and refunds are synced from Stripe
 
 **Setup:**
-1. Add `STRIPE_KEY`, `STRIPE_SECRET`, `STRIPE_WEBHOOK_SECRET` to `.env`
-2. Configure webhook endpoint in Stripe Dashboard: `https://your-domain.com/api/stripe/webhook`
-3. Use `stripe listen --forward-to localhost:8000/api/stripe/webhook` for local dev
+1. Add `STRIPE_PUBLISHABLE_KEY`, `STRIPE_SECRET_KEY`, and `STRIPE_WEBHOOK_SECRET` to `.env`
+2. Configure the Stripe endpoint as `https://your-domain.com/stripe/webhook`
+3. For local development, run `stripe listen --forward-to localhost:8000/stripe/webhook` and copy its `whsec_...` secret into `.env`
+4. Subscribe the endpoint to `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `payment_intent.succeeded`, `payment_intent.payment_failed`, `invoice.paid`, `invoice.payment_succeeded`, `invoice.payment_failed`, `charge.refunded`, `customer.subscription.updated`, and `customer.subscription.deleted`
+5. To backfill existing Stripe membership invoices, run `php artisan stripe:backfill-transactions --all`; target one subscription with `--subscription=sub_...`
+
+Add-on catalog management and quote responses are restricted to the System Administrator. Member add-on purchasing and quote requests require an active business membership. The scheduled quote-expiry command runs hourly; configure Laravel's scheduler in production.
 
 ### Magic Link Authentication (Fortify)
 - Passwordless login via email link

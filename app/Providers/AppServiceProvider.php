@@ -7,13 +7,19 @@ use App\Http\Controllers\RegistrationController;
 use App\Http\Middleware\EnsureDashboardModuleAccess;
 use App\Http\Middleware\EnsureSystemAdminModuleAccess;
 use App\Http\Responses\LoginResponse;
+use App\Http\Responses\RegisterResponse;
 use App\Models\User;
+use App\Models\AddonProduct;
+use App\Models\MemberAddon;
+use App\Policies\AddonProductPolicy;
+use App\Policies\MemberAddonPolicy;
 use App\Services\MemberActivityRecorder;
 use Illuminate\Auth\Events\Login;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\ServiceProvider;
 use Laravel\Fortify\Contracts\LoginResponse as LoginResponseContract;
+use Laravel\Fortify\Contracts\RegisterResponse as RegisterResponseContract;
 use Laravel\Fortify\Fortify;
 
 class AppServiceProvider extends ServiceProvider
@@ -24,6 +30,7 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->singleton(LoginResponseContract::class, LoginResponse::class);
+        $this->app->singleton(RegisterResponseContract::class, RegisterResponse::class);
     }
 
     /**
@@ -31,8 +38,27 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        Gate::policy(AddonProduct::class, AddonProductPolicy::class);
+        Gate::policy(MemberAddon::class, MemberAddonPolicy::class);
+
         Fortify::loginView('auth.login');
-        Fortify::registerView('auth.register');
+        Fortify::registerView(function () {
+            $plans = \App\Models\MembershipPlan::query()
+                ->where('is_active', true)
+                ->orderBy('sort_order')
+                ->orderBy('id')
+                ->get()
+                ->map(fn (\App\Models\MembershipPlan $plan): array => $plan->toTierArray())
+                ->values()
+                ->all();
+
+            return view('auth.register', [
+                'plans' => $plans,
+                'selectedPlanSlug' => request()->query('plan'),
+                'selectedInterval' => \App\Models\MembershipPlan::normalizeInterval((string) request()->query('interval', 'month')),
+                'stripeConfigured' => app(\App\Services\StripePaymentService::class)->isConfigured(),
+            ]);
+        });
         Fortify::requestPasswordResetLinkView('auth.forgot-password');
         Fortify::resetPasswordView('auth.reset-password');
         Fortify::resetUserPasswordsUsing(ResetUserPassword::class);

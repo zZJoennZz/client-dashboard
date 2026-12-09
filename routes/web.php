@@ -5,6 +5,8 @@ use App\Http\Controllers\BusinessMediaController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\MemberAccountController;
 use App\Http\Controllers\MemberActivityController;
+use App\Http\Controllers\MemberBillingController;
+use App\Http\Controllers\MemberAddonController;
 use App\Http\Controllers\MemberBusinessProfileController;
 use App\Http\Controllers\MemberCommunicationPreferenceController;
 use App\Http\Controllers\MemberEventController;
@@ -13,7 +15,9 @@ use App\Http\Controllers\MemberManagementController;
 use App\Http\Controllers\MemberReportController;
 use App\Http\Controllers\MemberResourceController;
 use App\Http\Controllers\PublicPageController;
+use App\Http\Controllers\StripeWebhookController;
 use App\Http\Controllers\SuperAdminBusinessController;
+use App\Http\Controllers\SuperAdminAddonController;
 use App\Http\Controllers\SuperAdminCommunicationController;
 use App\Http\Controllers\SuperAdminContentController;
 use App\Http\Controllers\SuperAdminController;
@@ -22,6 +26,7 @@ use App\Http\Controllers\SuperAdminEventController;
 use App\Http\Controllers\SuperAdminExportController;
 use App\Http\Controllers\SuperAdminMarketingController;
 use App\Http\Controllers\SuperAdminMembershipController;
+use App\Http\Controllers\SuperAdminMembershipPlanController;
 use App\Http\Controllers\SuperAdminOrderServiceController;
 use App\Http\Controllers\SuperAdminPlatformSettingsController;
 use Illuminate\Support\Facades\Route;
@@ -34,6 +39,7 @@ Route::get('/business-media/images/{image}', [BusinessMediaController::class, 'i
 Route::get('/business-media/videos/{video}', [BusinessMediaController::class, 'video'])->name('business-media.videos');
 Route::get('/pricing', [PublicPageController::class, 'pricing'])->name('pricing');
 Route::get('/contact', [PublicPageController::class, 'contact'])->name('contact');
+Route::post('/stripe/webhook', StripeWebhookController::class)->name('stripe.webhook');
 
 Route::middleware('auth')->group(function (): void {
     Route::get('/dashboard/data', [DashboardController::class, 'data'])->name('dashboard.data');
@@ -78,6 +84,28 @@ Route::middleware('auth')->group(function (): void {
         ->middleware('dashboard.module:reports')->name('dashboard.reports.submissions.summary');
     Route::get('/dashboard/reports/submissions/{report}/download', [MemberReportController::class, 'download'])
         ->middleware('dashboard.module:reports')->name('dashboard.reports.submissions.download');
+    Route::post('/dashboard/billing/membership/checkout', [MemberBillingController::class, 'checkoutMembership'])
+        ->middleware('dashboard.module:membership,write')->name('dashboard.billing.membership.checkout');
+    Route::get('/dashboard/billing/membership/success', [MemberBillingController::class, 'membershipSuccess'])
+        ->middleware('dashboard.module:membership')->name('dashboard.billing.membership.success');
+    Route::post('/dashboard/billing/membership/cancel', [MemberBillingController::class, 'cancelMembership'])
+        ->middleware('dashboard.module:membership,write')->name('dashboard.billing.membership.cancel');
+    Route::post('/dashboard/billing/portal', [MemberBillingController::class, 'billingPortal'])
+        ->middleware('dashboard.module:membership,write')->name('dashboard.billing.portal');
+    Route::post('/dashboard/addons/checkout', [MemberBillingController::class, 'checkoutAddon'])
+        ->middleware('dashboard.module:addons,write')->name('dashboard.addons.checkout');
+    Route::get('/dashboard/addons/success', [MemberBillingController::class, 'addonSuccess'])
+        ->middleware('dashboard.module:addons')->name('dashboard.addons.success');
+    Route::post('/dashboard/addons/{addonProduct}/purchase', [MemberAddonController::class, 'purchase'])
+        ->middleware('dashboard.module:addons,write')->name('dashboard.member-addons.purchase');
+    Route::post('/dashboard/addons/{addonProduct}/quote', [MemberAddonController::class, 'requestQuote'])
+        ->middleware('dashboard.module:addons,write')->name('dashboard.member-addons.quote');
+    Route::post('/dashboard/member-addons/{memberAddon}/accept', [MemberAddonController::class, 'acceptQuote'])
+        ->middleware('dashboard.module:addons,write')->name('dashboard.member-addons.accept');
+    Route::post('/dashboard/member-addons/{memberAddon}/decline', [MemberAddonController::class, 'declineQuote'])
+        ->middleware('dashboard.module:addons,write')->name('dashboard.member-addons.decline');
+    Route::post('/dashboard/member-addons/{memberAddon}/cancel', [MemberAddonController::class, 'cancel'])
+        ->middleware('dashboard.module:addons,write')->name('dashboard.member-addons.cancel');
     Route::get('/dashboard/{path?}', DashboardController::class)
         ->where('path', '.*')
         ->middleware('dashboard.module:path')
@@ -92,6 +120,10 @@ Route::middleware(['auth', 'can:system-admin', 'system.module'])
         Route::get('/api/settings', [SuperAdminPlatformSettingsController::class, 'show'])->name('settings.show');
         Route::put('/api/settings/membership-pricing', [SuperAdminPlatformSettingsController::class, 'updateMembershipPricing'])
             ->name('settings.membership-pricing.update');
+        Route::get('/api/membership-plans', [SuperAdminMembershipPlanController::class, 'index'])->name('membership-plans.index');
+        Route::post('/api/membership-plans', [SuperAdminMembershipPlanController::class, 'store'])->name('membership-plans.store');
+        Route::put('/api/membership-plans/{plan}', [SuperAdminMembershipPlanController::class, 'update'])->name('membership-plans.update');
+        Route::delete('/api/membership-plans/{plan}', [SuperAdminMembershipPlanController::class, 'destroy'])->name('membership-plans.destroy');
         Route::get('/api/engagement', SuperAdminEngagementController::class)->name('engagement');
         Route::get('/api/businesses', [SuperAdminController::class, 'businesses'])->name('businesses.index');
         Route::post('/api/businesses', [SuperAdminBusinessController::class, 'store'])->name('businesses.store');
@@ -131,6 +163,18 @@ Route::middleware(['auth', 'can:system-admin', 'system.module'])
         Route::delete('/api/marketing/{activity}', [SuperAdminMarketingController::class, 'archive'])->name('marketing.archive');
         Route::post('/api/services', [SuperAdminOrderServiceController::class, 'storeService'])->name('services.store');
         Route::put('/api/services/{service}', [SuperAdminOrderServiceController::class, 'updateService'])->name('services.update');
+        Route::get('/api/addon-products', [SuperAdminAddonController::class, 'index'])
+            ->can('super-admin')->name('addon-products.index');
+        Route::post('/api/addon-products', [SuperAdminAddonController::class, 'store'])
+            ->can('super-admin')->name('addon-products.store');
+        Route::put('/api/addon-products/{addonProduct}', [SuperAdminAddonController::class, 'update'])
+            ->can('super-admin')->name('addon-products.update');
+        Route::patch('/api/addon-products/{addonProduct}/deactivate', [SuperAdminAddonController::class, 'deactivate'])
+            ->can('super-admin')->name('addon-products.deactivate');
+        Route::get('/api/member-addons/quotes', [SuperAdminAddonController::class, 'quoteRequests'])
+            ->can('super-admin')->name('member-addons.quotes');
+        Route::put('/api/member-addons/{memberAddon}/quote', [SuperAdminAddonController::class, 'submitQuote'])
+            ->can('super-admin')->name('member-addons.quote');
         Route::patch('/api/orders/{order}/fulfillment', [SuperAdminOrderServiceController::class, 'updateOrder'])->name('orders.fulfillment');
         Route::get('/api/announcements', [SuperAdminCommunicationController::class, 'index'])->name('announcements.index');
         Route::post('/api/announcements/preview', [SuperAdminCommunicationController::class, 'preview'])->name('announcements.preview');

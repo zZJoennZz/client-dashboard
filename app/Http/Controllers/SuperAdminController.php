@@ -2,8 +2,8 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\AuditLog;
 use App\Models\AccessRole;
+use App\Models\AuditLog;
 use App\Models\Business;
 use App\Models\BusinessMetric;
 use App\Models\Event;
@@ -17,6 +17,7 @@ use App\Models\OrderPayment;
 use App\Models\Report;
 use App\Models\Resource;
 use App\Models\Service;
+use App\Models\Transaction;
 use App\Models\User;
 use Illuminate\Contracts\View\View;
 use Illuminate\Database\Eloquent\Builder;
@@ -381,12 +382,18 @@ class SuperAdminController extends Controller
             'id' => $membership->id,
             'business' => $membership->business?->company_name,
             'plan' => $membership->plan?->name,
+            'billing_interval' => $membership->billing_interval ?: 'month',
             'status' => $membership->status,
             'payment_status' => $membership->payment_status,
             'payment_is_simulated' => data_get($membership->metadata, 'payment_mode') === 'simulated'
                 || data_get($membership->metadata, 'payment_provider') === 'placeholder',
             'start_date' => $membership->start_date?->toDateString(),
             'renewal_date' => $membership->end_date?->toDateString(),
+            'lock_in_months' => (int) ($membership->lock_in_months ?? 0),
+            'lock_in_ends_at' => $membership->lock_in_ends_at?->toDateString(),
+            'is_locked_in' => $membership->isLockedIn(),
+            'cancel_at_period_end' => (bool) $membership->cancel_at_period_end,
+            'stripe_subscription_id' => $membership->stripe_subscription_id,
             'members' => $membership->business?->businessUsers
                 ->where('status', 'active')
                 ->map(fn ($association): array => [
@@ -620,10 +627,15 @@ class SuperAdminController extends Controller
                     'business_id' => $membership->business_id,
                     'business_name' => $membership->business?->company_name ?? 'Deleted business',
                     'plan' => $membership->plan?->name,
+                    'billing_interval' => $membership->billing_interval ?: 'month',
                     'status' => $membership->status,
                     'payment_status' => $membership->payment_status,
                     'start_date' => $membership->start_date?->toDateString(),
                     'end_date' => $membership->end_date?->toDateString(),
+                    'lock_in_months' => (int) ($membership->lock_in_months ?? 0),
+                    'lock_in_ends_at' => $membership->lock_in_ends_at?->toDateString(),
+                    'is_locked_in' => $membership->isLockedIn(),
+                    'cancel_at_period_end' => (bool) $membership->cancel_at_period_end,
                     'payment_is_simulated' => data_get($membership->metadata, 'payment_mode') === 'simulated'
                         || data_get($membership->metadata, 'payment_provider') === 'placeholder',
                 ];
@@ -794,19 +806,30 @@ class SuperAdminController extends Controller
                 break;
 
             case 'billing':
-                $query = OrderPayment::query()->with(['order.business', 'recorder.profile'])
-                    ->latest('payment_date');
-                $mapper = fn (OrderPayment $payment): array => [
-                    'id' => $payment->id,
-                    'order_number' => $payment->order?->order_number,
-                    'business_name' => $payment->order?->business?->company_name ?? 'Deleted business',
-                    'amount' => $payment->amount,
-                    'currency' => $payment->currency,
-                    'payment_date' => $payment->payment_date?->toDateString(),
-                    'method' => $payment->method,
-                    'reference' => $payment->reference,
-                    'status' => $payment->status,
-                    'recorded_by' => $payment->recorder?->profile?->full_name,
+                $query = Transaction::query()->with(['member'])->latest('paid_at')->latest();
+                $mapper = fn (Transaction $transaction): array => [
+                    'id' => $transaction->id,
+                    'business_id' => $transaction->member_id,
+                    'business_name' => $transaction->member?->company_name ?? 'Deleted business',
+                    'type' => $transaction->type->value,
+                    'amount' => $transaction->amount,
+                    'gross_amount' => $transaction->gross_amount ?? $transaction->amount,
+                    'net_amount' => $transaction->net_amount,
+                    'fee_amount' => $transaction->fee_amount,
+                    'currency' => $transaction->currency,
+                    'payment_date' => $transaction->paid_at?->toDateTimeString()
+                        ?? $transaction->created_at?->toDateTimeString(),
+                    'payment_intent_id' => $transaction->payment_intent_id,
+                    'charge_id' => $transaction->charge_id,
+                    'invoice_id' => $transaction->invoice_id,
+                    'subscription_id' => $transaction->subscription_id,
+                    'balance_transaction_id' => $transaction->balance_transaction_id,
+                    'receipt_url' => $transaction->receipt_url,
+                    'stripe_id' => $transaction->stripe_id,
+                    'failure_code' => $transaction->failure_code,
+                    'failure_message' => $transaction->failure_message,
+                    'status' => $transaction->status->value,
+                    'refunded_amount' => $transaction->refunded_amount,
                 ];
                 break;
 
@@ -863,7 +886,7 @@ class SuperAdminController extends Controller
         }
         if (! empty($filters['business_id']) && $section !== 'marketing') {
             match ($section) {
-                'billing' => $query->whereHas('order', fn (Builder $orders) => $orders->where('business_id', $filters['business_id'])),
+                'billing' => $query->where('member_id', $filters['business_id']),
                 'audit', 'services' => null,
                 default => $query->where('business_id', $filters['business_id']),
             };
@@ -875,7 +898,14 @@ class SuperAdminController extends Controller
                 'events', 'marketing', 'reports', 'content' => $query->where('title', 'like', $search),
                 'orders' => $query->where('order_number', 'like', $search),
                 'services' => $query->where('name', 'like', $search),
-                'billing' => $query->whereHas('order', fn (Builder $orders) => $orders->where('order_number', 'like', $search)),
+                'billing' => $query->where(function (Builder $transactions) use ($search): void {
+                    $transactions->where('stripe_id', 'like', $search)
+                        ->orWhere('payment_intent_id', 'like', $search)
+                        ->orWhere('invoice_id', 'like', $search)
+                        ->orWhere('subscription_id', 'like', $search)
+                        ->orWhere('charge_id', 'like', $search)
+                        ->orWhereHas('member', fn (Builder $members) => $members->where('company_name', 'like', $search));
+                }),
                 'analytics' => $query->where('metric_type', 'like', $search),
                 'audit' => $query->where('action', 'like', $search),
                 default => null,
@@ -885,7 +915,7 @@ class SuperAdminController extends Controller
             $dateColumn = match ($section) {
                 'events' => 'starts_at',
                 'marketing' => 'scheduled_at',
-                'billing' => 'payment_date',
+                'billing' => 'paid_at',
                 'analytics' => 'period_start',
                 default => 'created_at',
             };
@@ -895,11 +925,119 @@ class SuperAdminController extends Controller
             $dateColumn = match ($section) {
                 'events' => 'starts_at',
                 'marketing' => 'scheduled_at',
-                'billing' => 'payment_date',
+                'billing' => 'paid_at',
                 'analytics' => 'period_start',
                 default => 'created_at',
             };
             $query->whereDate($dateColumn, '<=', $filters['to']);
+        }
+
+        if ($section === 'billing') {
+            $legacy = OrderPayment::query()->with(['order.business', 'recorder.profile'])->latest('payment_date')->get()
+                ->map(fn (OrderPayment $payment): array => [
+                    'id' => 'legacy-'.$payment->id,
+                    'business_id' => $payment->order?->business_id,
+                    'business_name' => $payment->order?->business?->company_name ?? 'Deleted business',
+                    'type' => 'addon_one_time',
+                    'amount' => $payment->amount,
+                    'gross_amount' => $payment->amount,
+                    'net_amount' => null,
+                    'fee_amount' => 0,
+                    'currency' => $payment->currency,
+                    'payment_date' => $payment->payment_date?->toDateTimeString(),
+                    'payment_intent_id' => $payment->method === 'stripe' ? $payment->reference : null,
+                    'charge_id' => null,
+                    'invoice_id' => null,
+                    'subscription_id' => null,
+                    'balance_transaction_id' => null,
+                    'receipt_url' => null,
+                    'stripe_id' => $payment->reference,
+                    'failure_code' => null,
+                    'failure_message' => null,
+                    'status' => $payment->status,
+                    'refunded_amount' => 0,
+                ]);
+
+            $central = Transaction::query()->with('member')->latest('paid_at')->latest()->get()
+                ->map(fn (Transaction $transaction): array => [
+                    'id' => 'ledger-'.$transaction->id,
+                    'business_id' => $transaction->member_id,
+                    'business_name' => $transaction->member?->company_name ?? 'Deleted business',
+                    'type' => $transaction->type->value,
+                    'amount' => $transaction->amount,
+                    'gross_amount' => $transaction->gross_amount ?? $transaction->amount,
+                    'net_amount' => $transaction->net_amount,
+                    'fee_amount' => $transaction->fee_amount,
+                    'currency' => $transaction->currency,
+                    'payment_date' => $transaction->paid_at?->toDateTimeString()
+                        ?? $transaction->created_at?->toDateTimeString(),
+                    'payment_intent_id' => $transaction->payment_intent_id,
+                    'charge_id' => $transaction->charge_id,
+                    'invoice_id' => $transaction->invoice_id,
+                    'subscription_id' => $transaction->subscription_id,
+                    'balance_transaction_id' => $transaction->balance_transaction_id,
+                    'receipt_url' => $transaction->receipt_url,
+                    'stripe_id' => $transaction->stripe_id,
+                    'failure_code' => $transaction->failure_code,
+                    'failure_message' => $transaction->failure_message,
+                    'status' => $transaction->status->value,
+                    'refunded_amount' => $transaction->refunded_amount,
+                ]);
+
+            $records = $central->concat($legacy)->filter(function (array $record) use ($filters): bool {
+                if (! empty($filters['status']) && $record['status'] !== $filters['status']) {
+                    return false;
+                }
+                if (! empty($filters['business_id']) && (int) $record['business_id'] !== (int) $filters['business_id']) {
+                    return false;
+                }
+                if (! empty($filters['search'])) {
+                    $search = mb_strtolower($filters['search']);
+                    $haystack = mb_strtolower(implode(' ', array_filter([
+                        $record['business_name'],
+                        $record['stripe_id'],
+                        $record['payment_intent_id'],
+                        $record['invoice_id'],
+                        $record['subscription_id'],
+                        $record['charge_id'],
+                    ])));
+                    if (! str_contains($haystack, $search)) {
+                        return false;
+                    }
+                }
+                if (! empty($filters['from']) && $record['payment_date'] && substr($record['payment_date'], 0, 10) < $filters['from']) {
+                    return false;
+                }
+                if (! empty($filters['to']) && $record['payment_date'] && substr($record['payment_date'], 0, 10) > $filters['to']) {
+                    return false;
+                }
+
+                return true;
+            })->sortByDesc(fn (array $record): string => (string) ($record['payment_date'] ?? ''))->values();
+
+            $page = max(1, (int) ($filters['page'] ?? 1));
+            $total = $records->count();
+            $lastPage = max(1, (int) ceil($total / 25));
+            $data = $records->slice(($page - 1) * 25, 25)->values();
+
+            return response()->json([
+                'data' => $data,
+                'meta' => [
+                    'current_page' => $page,
+                    'last_page' => $lastPage,
+                    'total' => $total,
+                    'per_page' => 25,
+                ],
+                'business_options' => Business::query()
+                    ->whereNull('deleted_at')
+                    ->orderBy('company_name')
+                    ->get(['id', 'company_name'])
+                    ->map(fn (Business $business): array => [
+                        'id' => $business->id,
+                        'name' => $business->company_name,
+                    ])
+                    ->values(),
+            ]);
         }
 
         $paginator = $query->paginate(25)->withQueryString();

@@ -43,6 +43,7 @@ class User extends Authenticatable
         'overview',
         'business',
         'membership',
+        'addons',
         'reports',
         'events',
         'resources',

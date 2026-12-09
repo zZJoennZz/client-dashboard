@@ -71,7 +71,7 @@ class PublicPagesTest extends TestCase
         $this->get(route('home'))
             ->assertOk()
             ->assertSee(asset('storage/branding/the-argyle-buzz-logo.png'), false)
-            ->assertSee(asset('storage/img/Hero Section.jpg'), false);
+            ->assertSee(asset('storage/img/A house with a water wheel beside it.jpg'), false);
 
         config(['membership.amount' => '200']);
 

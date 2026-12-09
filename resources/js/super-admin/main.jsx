@@ -11,6 +11,7 @@ if (root) {
                 overviewUrl={root.dataset.overviewUrl}
                 settingsUrl={root.dataset.settingsUrl}
                 settingsUpdateUrl={root.dataset.settingsUpdateUrl}
+                membershipPlansUrl={root.dataset.membershipPlansUrl}
                 engagementUrl={root.dataset.engagementUrl}
                 businessesUrl={root.dataset.businessesUrl}
                 accountsUrl={root.dataset.accountsUrl}
@@ -23,6 +24,8 @@ if (root) {
                 marketingUrl={root.dataset.marketingUrl}
                 servicesUrl={root.dataset.servicesUrl}
                 ordersUrl={root.dataset.ordersUrl}
+                addonProductsUrl={root.dataset.addonProductsUrl}
+                addonQuotesUrl={root.dataset.addonQuotesUrl}
                 announcementsUrl={root.dataset.announcementsUrl}
                 exportUrl={root.dataset.exportUrl}
                 loginUrl={root.dataset.loginUrl}

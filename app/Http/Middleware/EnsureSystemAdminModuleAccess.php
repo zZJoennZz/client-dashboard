@@ -57,9 +57,12 @@ class EnsureSystemAdminModuleAccess
         $module = match ($routeSegment) {
             'resources' => 'content',
             'services' => 'orders',
+            'addon-products' => 'orders',
+            'member-addons' => 'orders',
             'announcements' => 'communications',
             'event-registrations' => 'events',
             'access-roles' => 'accounts',
+            'membership-plans' => 'settings',
             default => $routeSegment,
         };
 

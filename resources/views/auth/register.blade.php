@@ -149,10 +149,93 @@
 
                 <fieldset class="border-t border-[var(--rr-border)] pt-7">
                     <legend class="text-lg font-semibold text-[var(--rr-neutral-dark)]">Membership & payment</legend>
-                    <div class="mt-4 rounded-lg border border-[var(--rr-border)] bg-[var(--rr-neutral-light)] p-5">
-                        <p class="font-semibold text-[var(--rr-neutral-dark)]">The Argyle Buzz business membership</p>
-                        <p class="mt-1 text-sm leading-6 text-[var(--rr-neutral-mid)]">Membership pricing is being finalized. Stripe checkout will be added here later. For this test registration, membership is marked active with simulated payment status; no payment is collected.</p>
-                    </div>
+                    @if (!empty($plans))
+                        @php
+                            $defaultPlan = collect($plans)->firstWhere('slug', $selectedPlanSlug)
+                                ?? collect($plans)->firstWhere('is_default', true)
+                                ?? $plans[0];
+                            $initialPlanId = old('plan_id', $defaultPlan['id']);
+                            $initialInterval = old('billing_interval', $selectedInterval ?? 'month');
+                        @endphp
+                        <div class="mt-4 space-y-4" id="registration-tier-selector">
+                            <div class="flex flex-wrap items-center justify-between gap-3">
+                                <p class="text-sm font-medium text-[var(--rr-neutral-mid)]">Choose your membership tier and billing cycle.</p>
+                                <div class="inline-flex rounded-full border border-[var(--rr-border)] bg-[var(--rr-neutral-light)] p-1" role="group" aria-label="Billing period">
+                                    <label class="cursor-pointer">
+                                        <input type="radio" name="billing_interval" value="month" class="sr-only reg-interval-radio" @checked($initialInterval === 'month')>
+                                        <span class="reg-interval-pill inline-flex min-h-9 items-center rounded-full px-4 text-xs font-semibold transition {{ $initialInterval === 'month' ? 'bg-[var(--rr-primary)] text-white' : 'text-[var(--rr-neutral-dark)]' }}">Monthly</span>
+                                    </label>
+                                    <label class="cursor-pointer">
+                                        <input type="radio" name="billing_interval" value="year" class="sr-only reg-interval-radio" @checked($initialInterval === 'year')>
+                                        <span class="reg-interval-pill inline-flex min-h-9 items-center rounded-full px-4 text-xs font-semibold transition {{ $initialInterval === 'year' ? 'bg-[var(--rr-primary)] text-white' : 'text-[var(--rr-neutral-dark)]' }}">Yearly</span>
+                                    </label>
+                                </div>
+                            </div>
+
+                            <div class="grid gap-4 sm:grid-cols-2">
+                                @foreach ($plans as $plan)
+                                    @php
+                                        $checked = (string) $initialPlanId === (string) $plan['id'];
+                                    @endphp
+                                    <label
+                                        class="reg-tier-card flex cursor-pointer flex-col rounded-xl border p-4 transition {{ $checked ? 'border-[var(--rr-primary)] bg-[var(--rr-accent-light)]/25 ring-2 ring-[var(--rr-primary)]/20' : 'border-[var(--rr-border)] bg-white hover:border-[var(--rr-primary)]/50' }}"
+                                        data-monthly-price="{{ $plan['monthly_price'] ?? '' }}"
+                                        data-yearly-price="{{ $plan['yearly_price'] ?? '' }}"
+                                    >
+                                        <div class="flex items-start justify-between gap-2">
+                                            <div class="flex items-center gap-2.5">
+                                                <input type="radio" name="plan_id" value="{{ $plan['id'] }}" @checked($checked) required class="mt-0.5 size-4 text-[var(--rr-primary)] focus:ring-[var(--rr-primary)]">
+                                                <span class="font-semibold text-[var(--rr-neutral-dark)]">{{ $plan['name'] }}</span>
+                                            </div>
+                                            @if (($plan['lock_in_months'] ?? 0) > 0)
+                                                <span class="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900">{{ $plan['lock_in_months'] }}mo lock-in</span>
+                                            @endif
+                                        </div>
+                                        <p class="reg-tier-price mt-2 text-xl font-bold text-[var(--rr-primary)]">
+                                            @if ($initialInterval === 'year' && $plan['yearly_price'] !== null)
+                                                ${{ number_format((float) $plan['yearly_price'], 2) }} / year
+                                            @elseif ($plan['monthly_price'] !== null)
+                                                ${{ number_format((float) $plan['monthly_price'], 2) }} / month
+                                            @elseif ($plan['yearly_price'] !== null)
+                                                ${{ number_format((float) $plan['yearly_price'], 2) }} / year
+                                            @endif
+                                        </p>
+                                        @if (!empty($plan['description']))
+                                            <p class="mt-1 text-xs leading-5 text-[var(--rr-neutral-mid)]">{{ $plan['description'] }}</p>
+                                        @endif
+                                        @if (!empty($plan['features']))
+                                            <ul class="mt-3 space-y-1 text-xs text-[var(--rr-neutral-mid)]">
+                                                @foreach (array_slice($plan['features'], 0, 4) as $feature)
+                                                    <li class="flex gap-1.5"><span class="text-[var(--rr-accent)]" aria-hidden="true">✓</span><span>{{ $feature }}</span></li>
+                                                @endforeach
+                                            </ul>
+                                        @endif
+                                    </label>
+                                @endforeach
+                            </div>
+                            @error('plan_id')<p class="text-sm text-red-700">{{ $message }}</p>@enderror
+                            @error('billing_interval')<p class="text-sm text-red-700">{{ $message }}</p>@enderror
+
+                            <p class="rounded-lg border border-[var(--rr-border)] bg-[var(--rr-neutral-light)] p-4 text-xs leading-5 text-[var(--rr-neutral-mid)]">
+                                @if ($stripeConfigured)
+                                    After creating your account, you'll be redirected to Stripe's secure checkout to activate your selected membership tier.
+                                @else
+                                    Membership checkout is in test placeholder mode until Stripe keys are configured.
+                                @endif
+                            </p>
+                        </div>
+                    @else
+                        <div class="mt-4 rounded-lg border border-[var(--rr-border)] bg-[var(--rr-neutral-light)] p-5">
+                            <p class="font-semibold text-[var(--rr-neutral-dark)]">The Argyle Buzz business membership</p>
+                            <p class="mt-1 text-sm leading-6 text-[var(--rr-neutral-mid)]">
+                                @if ($stripeConfigured)
+                                    You will be redirected to Stripe checkout after completing your registration details.
+                                @else
+                                    Membership pricing is being finalized. Stripe checkout will be connected once membership tiers and Stripe keys are active.
+                                @endif
+                            </p>
+                        </div>
+                    @endif
                     <label for="terms" class="mt-5 flex items-start gap-3 text-sm leading-6 text-[var(--rr-neutral-dark)]">
                         <input id="terms" name="terms" type="checkbox" value="1" required @checked(old('terms')) class="mt-1 size-4 rounded border-[var(--rr-border)] text-[var(--rr-primary)] focus:ring-[var(--rr-primary)]">
                         <span>I confirm that I am authorized to register this business and agree to be contacted about membership. <span aria-hidden="true">*</span></span>
@@ -161,7 +244,7 @@
                 </fieldset>
 
                 <button type="submit" class="min-h-12 w-full rounded-lg bg-[var(--rr-highlight)] px-6 py-3 text-sm font-semibold text-white transition hover:bg-[var(--rr-highlight-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-highlight)]">
-                    Create account & join
+                    {{ $stripeConfigured ? 'Continue to Stripe checkout' : 'Create account & join' }}
                 </button>
             </form>
             <p class="mt-6 text-center text-sm text-[var(--rr-neutral-mid)]">Already registered? <a href="{{ route('login') }}" class="font-semibold text-[var(--rr-primary)] underline decoration-[var(--rr-highlight)] underline-offset-4">Log in</a></p>
@@ -181,5 +264,42 @@
 
         categorySelect.addEventListener('change', toggleOtherCategory);
         toggleOtherCategory();
+
+        const regIntervalRadios = document.querySelectorAll('.reg-interval-radio');
+        const regTierCards = document.querySelectorAll('.reg-tier-card');
+
+        function updateRegTierDisplay() {
+            const checkedInterval = document.querySelector('.reg-interval-radio:checked')?.value || 'month';
+            document.querySelectorAll('.reg-interval-radio').forEach((radio) => {
+                const pill = radio.nextElementSibling;
+                if (!pill) return;
+                pill.className = radio.checked
+                    ? 'reg-interval-pill inline-flex min-h-9 items-center rounded-full bg-[var(--rr-primary)] px-4 text-xs font-semibold text-white transition'
+                    : 'reg-interval-pill inline-flex min-h-9 items-center rounded-full px-4 text-xs font-semibold text-[var(--rr-neutral-dark)] transition';
+            });
+
+            regTierCards.forEach((card) => {
+                const input = card.querySelector('input[type="radio"][name="plan_id"]');
+                const priceEl = card.querySelector('.reg-tier-price');
+                const monthly = card.dataset.monthlyPrice;
+                const yearly = card.dataset.yearlyPrice;
+                const chosen = checkedInterval === 'year' ? (yearly || monthly) : (monthly || yearly);
+                const actualInterval = checkedInterval === 'year' ? (yearly ? 'year' : 'month') : (monthly ? 'month' : 'year');
+
+                if (priceEl && chosen) {
+                    priceEl.textContent = `$${Number(chosen).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / ${actualInterval}`;
+                }
+
+                card.className = input?.checked
+                    ? 'reg-tier-card flex cursor-pointer flex-col rounded-xl border border-[var(--rr-primary)] bg-[var(--rr-accent-light)]/25 p-4 ring-2 ring-[var(--rr-primary)]/20 transition'
+                    : 'reg-tier-card flex cursor-pointer flex-col rounded-xl border border-[var(--rr-border)] bg-white p-4 transition hover:border-[var(--rr-primary)]/50';
+            });
+        }
+
+        regIntervalRadios.forEach((radio) => radio.addEventListener('change', updateRegTierDisplay));
+        document.querySelectorAll('input[type="radio"][name="plan_id"]').forEach((radio) => {
+            radio.addEventListener('change', updateRegTierDisplay);
+        });
+        updateRegTierDisplay();
     </script>
 @endsection

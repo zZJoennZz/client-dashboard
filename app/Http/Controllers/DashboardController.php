@@ -2,15 +2,26 @@
 
 namespace App\Http\Controllers;
 
+use App\Enums\AddonPricingType;
+use App\Enums\MemberAddonStatus;
+use App\Enums\TransactionType;
+use App\Models\AddonProduct;
 use App\Models\Business;
 use App\Models\Event;
 use App\Models\EventRegistration;
 use App\Models\MarketingActivity;
 use App\Models\MemberActivity;
+use App\Models\MemberAddon;
 use App\Models\Membership;
+use App\Models\MembershipPlan;
+use App\Models\Order;
+use App\Models\OrderItem;
 use App\Models\Report;
 use App\Models\Resource;
+use App\Models\Service;
+use App\Models\Transaction;
 use App\Models\User;
+use App\Services\StripePaymentService;
 use Illuminate\Contracts\View\View;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
@@ -255,6 +266,148 @@ class DashboardController extends Controller
                 'recorded_at' => $item->created_at,
             ]);
 
+        $membershipPlans = MembershipPlan::query()
+            ->where('is_active', true)
+            ->orderBy('sort_order')
+            ->orderBy('id')
+            ->get()
+            ->map(fn (MembershipPlan $plan): array => $plan->toTierArray())
+            ->values();
+
+        $addonServices = $canRead('addons')
+            ? Service::query()
+                ->where('status', 'available')
+                ->orderByDesc('is_featured')
+                ->orderBy('sort_order')
+                ->orderBy('name')
+                ->get(['id', 'name', 'slug', 'description', 'price', 'currency', 'is_featured'])
+                ->map(fn (Service $service): array => [
+                    'id' => $service->id,
+                    'name' => $service->name,
+                    'slug' => $service->slug,
+                    'description' => $service->description,
+                    'price' => $service->price,
+                    'currency' => $service->currency ?: 'USD',
+                    'is_featured' => (bool) $service->is_featured,
+                ])
+                ->values()
+            : collect();
+
+        $addonOrders = $canRead('addons') && $businessIds !== []
+            ? Order::query()
+                ->whereIn('business_id', $businessIds)
+                ->with(['items', 'business:id,company_name'])
+                ->latest()
+                ->limit(30)
+                ->get()
+                ->map(fn (Order $order): array => [
+                    'id' => $order->id,
+                    'order_number' => $order->order_number,
+                    'business_id' => $order->business_id,
+                    'business_name' => $order->business?->company_name,
+                    'status' => $order->status,
+                    'payment_status' => $order->payment_status,
+                    'total' => $order->total,
+                    'currency' => $order->currency ?: 'USD',
+                    'notes' => $order->notes,
+                    'submitted_at' => $order->submitted_at?->toDateTimeString() ?? $order->created_at?->toDateTimeString(),
+                    'items' => $order->items->map(fn (OrderItem $item): array => [
+                        'id' => $item->id,
+                        'service_id' => $item->service_id,
+                        'service_name' => $item->service_name,
+                        'quantity' => $item->quantity,
+                        'unit_price' => $item->unit_price,
+                        'line_total' => $item->line_total,
+                    ])->values(),
+                ])
+                ->values()
+            : collect();
+
+        $addonProducts = $canRead('addons')
+            ? AddonProduct::query()
+                ->where('is_active', true)
+                ->orderBy('name')
+                ->get()
+                ->map(fn (AddonProduct $product): array => [
+                    'id' => $product->id,
+                    'name' => $product->name,
+                    'description' => $product->description,
+                    'pricing_type' => $product->pricing_type->value,
+                    'base_price' => $product->base_price,
+                    'lock_in_period_months' => $product->lock_in_period_months,
+                    'setup_fee' => $product->setup_fee,
+                    'currency' => $product->currency ?: 'USD',
+                ])
+                ->values()
+            : collect();
+
+        $memberAddons = $canRead('addons') && $businessIds !== []
+            ? MemberAddon::query()
+                ->whereIn('member_id', $businessIds)
+                ->with('addonProduct:id,name,currency,pricing_type')
+                ->latest()
+                ->limit(50)
+                ->get()
+                ->map(fn (MemberAddon $memberAddon): array => [
+                    'id' => $memberAddon->id,
+                    'business_id' => $memberAddon->member_id,
+                    'product_name' => $memberAddon->addonProduct?->name,
+                    'pricing_type' => ($memberAddon->pricing_type ?? $memberAddon->addonProduct?->pricing_type)?->value,
+                    'currency' => $memberAddon->currency ?: ($memberAddon->addonProduct?->currency ?: 'USD'),
+                    'status' => $memberAddon->status->value,
+                    'request_details' => $memberAddon->request_details,
+                    'quoted_price' => $memberAddon->quoted_price,
+                    'quote_expires_at' => $memberAddon->quote_expires_at?->toDateTimeString(),
+                    'lock_in_until' => $memberAddon->lock_in_until?->toDateTimeString(),
+                    'is_locked_in' => $memberAddon->isLockedIn(),
+                    'can_cancel' => $memberAddon->status === MemberAddonStatus::Active
+                        && filled($memberAddon->stripe_subscription_id)
+                        && ! $memberAddon->isLockedIn()
+                        && ! $memberAddon->cancel_at_period_end
+                        && (($memberAddon->pricing_type ?? $memberAddon->addonProduct?->pricing_type) !== AddonPricingType::MonthlyLockin
+                            || $memberAddon->lock_in_until !== null),
+                    'cancel_at_period_end' => (bool) $memberAddon->cancel_at_period_end,
+                    'has_stripe_subscription' => filled($memberAddon->stripe_subscription_id),
+                    'created_at' => $memberAddon->created_at?->toDateTimeString(),
+                ])
+                ->values()
+            : collect();
+
+        $transactions = ($canRead('addons') || $canRead('membership')) && $businessIds !== []
+            ? Transaction::query()
+                ->whereIn('member_id', $businessIds)
+                ->when(! $canRead('addons'), fn ($query) => $query->where('type', TransactionType::SubscriptionRenewal->value))
+                ->with('member:id,company_name')
+                ->latest()
+                ->limit(50)
+                ->get()
+                ->map(fn (Transaction $transaction): array => [
+                    'id' => $transaction->id,
+                    'business_id' => $transaction->member_id,
+                    'business_name' => $transaction->member?->company_name,
+                    'type' => $transaction->type->value,
+                    'amount' => $transaction->amount,
+                    'gross_amount' => $transaction->gross_amount,
+                    'net_amount' => $transaction->net_amount,
+                    'fee_amount' => $transaction->fee_amount,
+                    'currency' => $transaction->currency,
+                    'status' => $transaction->status->value,
+                    'payment_intent_id' => $transaction->payment_intent_id,
+                    'charge_id' => $transaction->charge_id,
+                    'invoice_id' => $transaction->invoice_id,
+                    'subscription_id' => $transaction->subscription_id,
+                    'balance_transaction_id' => $transaction->balance_transaction_id,
+                    'receipt_url' => $transaction->receipt_url,
+                    'failure_code' => $transaction->failure_code,
+                    'failure_message' => $transaction->failure_message,
+                    'paid_at' => $transaction->paid_at?->toDateTimeString(),
+                    'created_at' => $transaction->created_at?->toDateTimeString(),
+                ])
+                ->values()
+            : collect();
+
+        $stripe = app(StripePaymentService::class);
+
         return response()->json([
             'user' => [
                 'name' => $user->profile?->full_name ?? '',
@@ -277,6 +430,15 @@ class DashboardController extends Controller
                 'dashboard_role' => $isSuperAdmin ? 'super_administrator' : 'member',
             ],
             'module_permissions' => $moduleAccess,
+            'stripe_configured' => $stripe->isConfigured(),
+            'stripe_publishable_key' => $stripe->publishableKey(),
+            'membership_plans' => $membershipPlans,
+            'addon_services' => $addonServices,
+            'addon_orders' => $addonOrders,
+            'addon_products' => $addonProducts,
+            'member_addons' => $memberAddons,
+            'transactions' => $transactions,
+            'payment_error' => $request->session()->pull('payment_error'),
             'business_category_options' => config('business_categories.standard'),
             'event_business_options' => $eventBusinessOptions,
             'business' => $canRead('business') && $business
@@ -382,14 +544,31 @@ class DashboardController extends Controller
      */
     private function membershipData(Membership $membership): array
     {
+        $interval = MembershipPlan::normalizeInterval((string) ($membership->billing_interval ?: $membership->plan?->billing_interval ?: 'month'));
+        $price = $membership->plan?->priceForInterval($interval);
+
         return [
+            'id' => $membership->id,
+            'plan_id' => $membership->plan_id,
             'plan' => $membership->plan?->name,
+            'plan_slug' => $membership->plan?->slug,
+            'billing_interval' => $interval,
+            'price' => $price,
+            'currency' => $membership->plan?->currency ?: 'USD',
+            'features' => $membership->plan?->features ?? [],
             'status' => $membership->status,
             'payment_status' => $membership->payment_status,
             'payment_is_simulated' => data_get($membership->metadata, 'payment_mode') === 'simulated'
                 || data_get($membership->metadata, 'payment_provider') === 'placeholder',
             'start_date' => $membership->start_date?->toDateString(),
             'end_date' => $membership->end_date?->toDateString(),
+            'lock_in_months' => (int) ($membership->lock_in_months ?? 0),
+            'lock_in_ends_at' => $membership->lock_in_ends_at?->toDateString(),
+            'is_locked_in' => $membership->isLockedIn(),
+            'can_self_cancel' => $membership->canSelfCancel(),
+            'cancel_at_period_end' => (bool) $membership->cancel_at_period_end,
+            'cancelled_at' => $membership->cancelled_at?->toDateString(),
+            'has_stripe_customer' => filled($membership->stripe_customer_id) || filled($membership->business?->stripe_customer_id),
         ];
     }
 

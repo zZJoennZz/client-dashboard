@@ -4,6 +4,7 @@ export const navigation = [
     { key: 'overview', label: 'Overview', icon: '⌂', href: '/dashboard' },
     { key: 'business', label: 'Business profile', icon: '▤', href: '/dashboard/business' },
     { key: 'membership', label: 'Membership', icon: '◇', href: '/dashboard/membership' },
+    { key: 'addons', label: 'Add-ons & products', icon: '✦', href: '/dashboard/addons' },
     { key: 'reports', label: 'Reports', icon: '▧', href: '/dashboard/reports' },
     { key: 'events', label: 'Events', icon: '▦', href: '/dashboard/events' },
     { key: 'resources', label: 'How-To Library', icon: '▱', href: '/dashboard/resources' },
