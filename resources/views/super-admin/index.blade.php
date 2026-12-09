@@ -7,6 +7,7 @@
     <meta name="theme-color" content="#F9FAFB">
     <title>{{ $roleLabel }} · The Argyle Buzz</title>
     <meta name="description" content="Platform-wide system administration for The Argyle Buzz.">
+    <meta name="robots" content="noindex">
     @vite(['resources/css/app.css', 'resources/js/super-admin/main.jsx'])
 </head>
 <body class="min-h-screen bg-[var(--rr-background)] font-sans text-[var(--rr-neutral-dark)] antialiased">

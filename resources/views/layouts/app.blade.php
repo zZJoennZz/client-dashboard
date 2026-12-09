@@ -16,6 +16,7 @@
     <meta property="og:title" content="@yield('title', 'The Argyle Buzz')">
     <meta property="og:description" content="@yield('description', 'Discover and support independent businesses in Argyle.')">
     <meta property="og:type" content="@yield('og_type', 'website')">
+    <meta name="robots" content="noindex">
     @viteReactRefresh
     @vite(['resources/css/app.css', 'resources/js/app.js'])
 </head>
