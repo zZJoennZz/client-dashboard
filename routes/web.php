@@ -121,6 +121,8 @@ Route::middleware(['auth', 'can:system-admin', 'system.module'])
         Route::get('/api/backups', [SuperAdminBackupController::class, 'index'])->name('backups.index');
         Route::put('/api/backups/settings', [SuperAdminBackupController::class, 'updateSettings'])->name('backups.settings.update');
         Route::post('/api/backups/run', [SuperAdminBackupController::class, 'run'])->name('backups.run');
+        Route::get('/api/backups/{backupRun}/inspect', [SuperAdminBackupController::class, 'inspect'])->name('backups.inspect');
+        Route::post('/api/backups/{backupRun}/restore', [SuperAdminBackupController::class, 'restore'])->name('backups.restore');
         Route::get('/api/backups/{backupRun}/download', [SuperAdminBackupController::class, 'download'])->name('backups.download');
         Route::delete('/api/backups/{backupRun}', [SuperAdminBackupController::class, 'destroy'])->name('backups.destroy');
         Route::get('/api/settings', [SuperAdminPlatformSettingsController::class, 'show'])->name('settings.show');

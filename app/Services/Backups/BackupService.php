@@ -8,12 +8,15 @@ use App\Models\BackupSetting;
 use App\Models\User;
 use Carbon\CarbonImmutable;
 use Illuminate\Filesystem\FilesystemAdapter;
+use Illuminate\Support\Str;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 use League\Flysystem\AwsS3V3\AwsS3V3Adapter;
+use Symfony\Component\Process\Process;
 use Throwable;
 
 class BackupService
@@ -21,6 +24,7 @@ class BackupService
     public function __construct(
         private readonly BackupArchiveBuilder $archiveBuilder,
         private readonly DatabaseDumpExporter $databaseExporter,
+        private readonly BackupRestorer $restorer,
     ) {}
 
     /**
@@ -35,14 +39,63 @@ class BackupService
         $destination = $this->destinationStatus($settings);
         $latestStored = BackupRun::query()->where('status', 'succeeded')
             ->whereNotNull('file_path')->latest('completed_at')->first();
+        $now = CarbonImmutable::now(config('app.timezone'));
+        $latestDue = $this->latestScheduledAt($settings, $now);
+        $lastClaimed = $settings->last_scheduled_at
+            ? CarbonImmutable::instance($settings->last_scheduled_at)
+            : null;
+        $restoreHistory = AuditLog::query()
+            ->whereIn('action', [
+                'backup.restoration.started',
+                'backup.restoration.succeeded',
+                'backup.restoration.failed',
+                'backup.restoration.interrupted',
+                'backup.restoration.recovered',
+                'backup.restoration.rolled_back',
+            ])
+            ->latest()->limit(20)->get();
+        $workspacePath = storage_path('app/private/backups');
+        $workspaceAvailable = is_dir($workspacePath)
+            ? is_writable($workspacePath)
+            : is_writable(dirname($workspacePath));
+        $databaseCapability = $this->databaseExporter->capability();
+        $phpCli = $this->phpCliCapability();
+        $storageRootCapabilities = $this->storageRootCapabilities();
+        $storageRestoreAvailable = $workspaceAvailable && $this->storageRestoreAvailable($storageRootCapabilities);
+        $databaseRestoreAvailable = $workspaceAvailable
+            && class_exists(\ZipArchive::class)
+            && ($databaseCapability['restore_available'] ?? false)
+            && $destination['available'];
 
         return [
             'settings' => $this->settingsPayload($settings),
             'capabilities' => [
-                'database' => $this->databaseExporter->capability(),
+                'database' => $databaseCapability,
                 'process_control' => function_exists('proc_open'),
+                'php_cli' => $phpCli,
                 'zip' => class_exists(\ZipArchive::class),
+                'sqlite3' => class_exists(\SQLite3::class),
                 'openssl' => extension_loaded('openssl'),
+                'workspace' => [
+                    'available' => $workspaceAvailable,
+                    'path' => $workspacePath,
+                    'message' => $workspaceAvailable
+                        ? 'The protected backup workspace is writable.'
+                        : 'The protected backup workspace is not writable by PHP.',
+                ],
+                'runtime' => [
+                    'max_execution_time' => ini_get('max_execution_time'),
+                    'memory_limit' => ini_get('memory_limit'),
+                    'temporary_disk_free_bytes' => disk_free_space(storage_path('app')) ?: null,
+                ],
+                'restoration' => [
+                    'database_available' => $databaseRestoreAvailable,
+                    'database_message' => $databaseRestoreAvailable
+                        ? 'A database restore utility, protected workspace, and safety-backup destination are available.'
+                        : 'Database restore requires ZipArchive, a writable protected workspace, an import utility, and an available safety-backup destination.',
+                    'storage_available' => $storageRestoreAvailable,
+                ],
+                'storage_roots' => $storageRootCapabilities,
                 'zip_encryption' => defined('ZipArchive::EM_AES_256')
                     && method_exists(\ZipArchive::class, 'setEncryptionName')
                     && $this->archiveBuilder->encryptionAvailable(),
@@ -64,8 +117,13 @@ class BackupService
                 'automated_enabled' => $settings->automated_enabled,
                 'last_successful_backup' => $lastSuccessful?->completed_at?->toIso8601String(),
                 'next_scheduled_backup' => $settings->enabled && $settings->automated_enabled
-                    ? $this->nextScheduledAt($settings)?->toIso8601String()
+                    ? $this->nextScheduledAt($settings, $now)?->toIso8601String()
                     : null,
+                'missed_scheduled_backup' => $settings->enabled && $settings->automated_enabled
+                    && $latestDue !== null
+                    && ($lastClaimed === null || $latestDue->greaterThan($lastClaimed)),
+                'last_intended_scheduled_backup' => $lastClaimed?->toIso8601String(),
+                'last_scheduled_backup_due' => $latestDue?->toIso8601String(),
                 'stored_backup_count' => BackupRun::query()->where('status', 'succeeded')
                     ->whereNotNull('file_path')->count(),
                 'latest_size_bytes' => $latestStored?->size_bytes,
@@ -75,6 +133,12 @@ class BackupService
             'history' => BackupRun::query()->with('creator:id,email')
                 ->latest('started_at')->paginate(25)
                 ->through(fn (BackupRun $run): array => $this->runPayload($run)),
+            'restoration_history' => $restoreHistory->map(fn (AuditLog $entry): array => [
+                'action' => $entry->action,
+                'created_at' => $entry->created_at?->toIso8601String(),
+                'actor' => $entry->actor?->email,
+                'details' => $entry->new_values ?? [],
+            ])->values(),
         ];
     }
 
@@ -89,24 +153,33 @@ class BackupService
             ]);
         }
 
-        $settings = BackupSetting::current();
-        $previous = $this->settingsPayload($settings);
-        $settings->fill($data);
-        $scheduleChanged = $settings->isDirty([
-            'automated_enabled',
-            'enabled',
-            'frequency',
-            'interval',
-            'weekday',
-            'execution_time',
-        ]);
-        if (! $settings->automated_enabled || ! $settings->enabled) {
-            $settings->schedule_anchor_at = null;
-        } elseif ($scheduleChanged || ! $settings->schedule_anchor_at) {
-            $settings->schedule_anchor_at = $this->scheduleAnchor($settings, CarbonImmutable::now(config('app.timezone')));
-        }
-        $settings->updated_by = $actor->id;
-        $settings->save();
+        BackupSetting::current();
+        $previous = [];
+        $settings = DB::transaction(function () use ($data, $actor, &$previous): BackupSetting {
+            $settings = BackupSetting::query()->lockForUpdate()->findOrFail(1);
+            $previous = $this->settingsPayload($settings);
+            $settings->fill($data);
+            $scheduleChanged = $settings->isDirty([
+                'automated_enabled',
+                'enabled',
+                'frequency',
+                'interval',
+                'weekday',
+                'execution_time',
+            ]);
+            if (! $settings->automated_enabled || ! $settings->enabled) {
+                $settings->schedule_anchor_at = null;
+            } elseif ($scheduleChanged || ! $settings->schedule_anchor_at) {
+                $settings->schedule_anchor_at = $this->scheduleAnchor($settings, CarbonImmutable::now(config('app.timezone')));
+            }
+            if ($scheduleChanged || ! $settings->automated_enabled || ! $settings->enabled) {
+                $settings->last_scheduled_at = null;
+            }
+            $settings->updated_by = $actor->id;
+            $settings->save();
+
+            return $settings;
+        });
 
         AuditLog::record($actor, 'backup.settings.updated', $settings, $previous, $this->settingsPayload($settings), [
             'source' => 'backup-management',
@@ -128,20 +201,56 @@ class BackupService
      */
     public function runScheduled(): array
     {
-        $settings = BackupSetting::current();
-        if (! $settings->enabled || ! $settings->automated_enabled || ! $this->isDue($settings)) {
+        $lock = Cache::store('file')->lock('backup-management:execution', 86400);
+        if (! $lock->get()) {
             return [];
         }
 
-        return $this->execute('scheduled', null, true);
+        try {
+            $now = CarbonImmutable::now(config('app.timezone'));
+            $claim = DB::transaction(function () use ($now): ?array {
+                $settings = BackupSetting::query()->lockForUpdate()->find(1);
+                if (! $settings || ! $settings->enabled || ! $settings->automated_enabled
+                    || $this->enabledTypes($settings) === []) {
+                    return null;
+                }
+
+                $scheduledAt = $this->latestScheduledAt($settings, $now);
+                if ($scheduledAt === null
+                    || ($settings->last_scheduled_at
+                        && $scheduledAt->lessThanOrEqualTo(CarbonImmutable::instance($settings->last_scheduled_at)))) {
+                    return null;
+                }
+
+                $settings->last_scheduled_at = $scheduledAt;
+                $settings->save();
+
+                return [$settings, $scheduledAt];
+            });
+
+            if ($claim === null) {
+                return [];
+            }
+
+            return $this->execute('scheduled', null, true, $claim[1], true, $claim[0]);
+        } finally {
+            $lock->release();
+        }
     }
 
     /**
      * @return list<BackupRun>
      */
-    private function execute(string $type, ?User $actor, bool $scheduled): array
+    private function execute(
+        string $type,
+        ?User $actor,
+        bool $scheduled,
+        ?CarbonImmutable $scheduledAt = null,
+        bool $lockHeld = false,
+        ?BackupSetting $activeSettings = null,
+    ): array
     {
-        $settings = BackupSetting::current();
+        $settings = $activeSettings ?? BackupSetting::current();
         if (! $scheduled && ! $settings->enabled) {
             throw ValidationException::withMessages(['backup' => 'Backups are disabled. Enable backups before running a manual backup.']);
         }
@@ -165,26 +274,31 @@ class BackupService
             }
         }
 
-        $lock = Cache::lock('backup-management:execution', 86400);
-        if (! $lock->get()) {
-            if ($scheduled) {
-                return [];
-            }
-
-            throw ValidationException::withMessages(['backup' => 'Another backup is already running. Try again after it completes.']);
+        $lock = $lockHeld ? null : Cache::store('file')->lock('backup-management:execution', 86400);
+        if ($lock !== null && ! $lock->get()) {
+            if ($scheduled) return [];
+            throw ValidationException::withMessages(['backup' => 'Another backup or restoration is already running. Try again after it completes.']);
         }
 
         try {
             return array_map(
-                fn (string $backupType): BackupRun => $this->runOne($backupType, $actor, $settings),
+                fn (string $backupType): BackupRun => $this->runOne(
+                    $backupType,
+                    $actor,
+                    $settings,
+                    $scheduledAt ? [
+                        'intended_scheduled_at' => $scheduledAt->toIso8601String(),
+                        'actual_execution_at' => CarbonImmutable::now(config('app.timezone'))->toIso8601String(),
+                    ] : [],
+                ),
                 $types,
             );
         } finally {
-            $lock->release();
+            $lock?->release();
         }
     }
 
-    private function runOne(string $type, ?User $actor, BackupSetting $settings): BackupRun
+    private function runOne(string $type, ?User $actor, BackupSetting $settings, array $executionDetails = []): BackupRun
     {
         $identifier = (string) str()->uuid();
         $destinationDisk = $settings->destination === 's3' ? 'backup_s3' : 'backup_local';
@@ -197,7 +311,10 @@ class BackupService
             'file_path' => $destinationPath,
             'created_by' => $actor?->id,
             'started_at' => now(),
-            'details' => ['trigger' => $actor ? 'manual' : 'scheduled'],
+            'details' => array_merge(
+                ['trigger' => $actor ? 'manual' : 'scheduled'],
+                $executionDetails,
+            ),
         ]);
         $workspace = storage_path('app/private/backups/.working/'.$run->identifier);
         $archivePath = null;
@@ -320,6 +437,7 @@ class BackupService
     {
         $settings = BackupSetting::current();
         $result = ['deleted' => 0, 'retained' => 0, 'failures' => 0, 'interrupted' => 0];
+        $result['interrupted'] += $this->recoverInterruptedRestorations();
 
         $interruptedRuns = BackupRun::query()->where('status', 'running')
             ->where('started_at', '<', now()->subDay())->get();
@@ -473,7 +591,8 @@ class BackupService
     public function download(BackupRun $run): void
     {
         try {
-            $available = $run->disk && $run->file_path
+            $available = in_array($run->disk, ['backup_local', 'backup_s3'], true)
+                && $run->file_path === $run->identifier.'.zip'
                 && Storage::disk($run->disk)->exists($run->file_path);
         } catch (Throwable) {
             $available = false;
@@ -487,6 +606,182 @@ class BackupService
     public function downloadName(BackupRun $run): string
     {
         return $run->identifier.'.zip';
+    }
+
+    /**
+     * @return array{integrity: array<string, mixed>, manifest: array<string, mixed>}
+     */
+    public function inspectRestore(BackupRun $run): array
+    {
+        $workspace = $this->restoreWorkspace($run);
+        try {
+            $archivePath = $this->stageVerifiedArchive($run, $workspace);
+            try {
+                $integrity = $this->restorer->inspect($run, $archivePath);
+            } catch (BackupException $exception) {
+                throw ValidationException::withMessages(['backup' => $exception->getMessage()]);
+            }
+
+            return [
+                'integrity' => $integrity,
+                'manifest' => [
+                    'identifier' => $run->identifier,
+                    'type' => $integrity['type'],
+                    'database_driver' => $integrity['database_driver'],
+                    'encrypted' => $integrity['encrypted'],
+                    'file_count' => $integrity['file_count'],
+                    'size_bytes' => $run->size_bytes,
+                    'checksum' => $run->checksum,
+                ],
+            ];
+        } finally {
+            $this->removeWorkspace($workspace);
+        }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function restore(BackupRun $run, User $actor, string $confirmation): array
+    {
+        if ($confirmation !== 'RESTORE '.$run->identifier) {
+            throw ValidationException::withMessages([
+                'confirmation' => 'Type RESTORE followed by the backup identifier to confirm this destructive operation.',
+            ]);
+        }
+        if ($run->status !== 'succeeded' || ! in_array($run->type, ['database', 'storage'], true)) {
+            throw ValidationException::withMessages(['backup' => 'Only successfully stored database or storage archives can be restored.']);
+        }
+        if ($run->type === 'storage' && ! $this->storageRestoreAvailable()) {
+            throw ValidationException::withMessages([
+                'restore' => 'Storage restoration is unavailable because ZipArchive, a protected workspace, or a configured upload destination is not ready.',
+            ]);
+        }
+        if ($run->type === 'database'
+            && (! class_exists(\ZipArchive::class)
+                || ! ($this->databaseExporter->capability()['restore_available'] ?? false)
+                || ! $this->backupWorkspaceAvailable()
+                || ! $this->destinationStatus(BackupSetting::current())['available'])) {
+            throw ValidationException::withMessages([
+                'restore' => 'Database restoration is unavailable because a required ZIP, workspace, or database restore capability is missing.',
+            ]);
+        }
+
+        $lock = Cache::store('file')->lock('backup-management:execution', 86400);
+        if (! $lock->get()) {
+            throw ValidationException::withMessages(['restore' => 'Another backup or restoration is already running. Try again after it completes.']);
+        }
+
+        $workspace = '';
+        $preserveWorkspace = false;
+        try {
+            $workspace = $this->restoreWorkspace($run);
+            $archivePath = $this->stageVerifiedArchive($run, $workspace);
+            try {
+                $this->restorer->inspect($run, $archivePath);
+            } catch (BackupException $exception) {
+                throw ValidationException::withMessages(['backup' => $exception->getMessage()]);
+            }
+            $safetyBackup = null;
+            if ($run->type === 'database') {
+                $safetyBackup = $this->runOne('database', $actor, BackupSetting::current());
+                if ($safetyBackup->status !== 'succeeded') {
+                    throw ValidationException::withMessages([
+                        'restore' => 'The current database safety backup failed. The selected backup was not restored.',
+                    ]);
+                }
+            }
+
+            AuditLog::record($actor, 'backup.restoration.started', $run, [], [
+                'identifier' => $run->identifier,
+                'type' => $run->type,
+                'safety_backup_identifier' => $safetyBackup?->identifier,
+            ], ['source' => 'backup-management']);
+            try {
+                $this->persistRestoreState($workspace, $run, $safetyBackup, $actor);
+            } catch (BackupException $exception) {
+                throw ValidationException::withMessages(['restore' => $exception->getMessage()]);
+            }
+
+            try {
+                $result = $this->restorer->restore($run, $archivePath, $workspace);
+                if ($safetyBackup !== null) {
+                    $attributes = $safetyBackup->getAttributes();
+                    unset($attributes['id']);
+                    BackupRun::query()->updateOrCreate(
+                        ['identifier' => $safetyBackup->identifier],
+                        $attributes,
+                    );
+                    AuditLog::record($actor, 'backup.safety_created', null, [], [
+                        'identifier' => $safetyBackup->identifier,
+                        'type' => 'database',
+                    ], ['source' => 'backup-restoration']);
+                }
+                AuditLog::record($actor, 'backup.restoration.succeeded', $run, [], [
+                    'identifier' => $run->identifier,
+                    'type' => $run->type,
+                    'restored_files' => $result['restored_files'],
+                    'database_driver' => $result['database_driver'],
+                    'safety_backup_identifier' => $safetyBackup?->identifier,
+                ], ['source' => 'backup-management']);
+
+                return [
+                    'status' => 'succeeded',
+                    'identifier' => $run->identifier,
+                    'type' => $run->type,
+                    'restored_files' => $result['restored_files'],
+                    'database_driver' => $result['database_driver'],
+                    'safety_backup_identifier' => $safetyBackup?->identifier,
+                ];
+            } catch (Throwable $exception) {
+                $failureMessage = $exception->getMessage();
+                if ($safetyBackup !== null) {
+                    try {
+                        $safetyArchive = $this->stageVerifiedArchive($safetyBackup, $workspace);
+                        $this->restorer->restore($safetyBackup, $safetyArchive, $workspace);
+                        $attributes = $safetyBackup->getAttributes();
+                        unset($attributes['id']);
+                        BackupRun::query()->updateOrCreate(
+                            ['identifier' => $safetyBackup->identifier],
+                            $attributes,
+                        );
+                        AuditLog::record($actor, 'backup.restoration.rolled_back', $run, [], [
+                            'identifier' => $run->identifier,
+                            'type' => $run->type,
+                            'safety_backup_identifier' => $safetyBackup->identifier,
+                        ], ['source' => 'backup-management']);
+                    } catch (Throwable $rollbackException) {
+                        $preserveWorkspace = true;
+                        $failureMessage .= ' Safety backup restoration also failed: '.$rollbackException->getMessage();
+                        Log::error('Database restore rollback failed; the safety archive was retained for recovery.', [
+                            'backup_identifier' => $run->identifier,
+                            'safety_backup_identifier' => $safetyBackup->identifier,
+                            'exception' => get_class($rollbackException),
+                            'message' => $rollbackException->getMessage(),
+                        ]);
+                    }
+                }
+                Log::warning('Backup restoration failed.', [
+                    'backup_identifier' => $run->identifier,
+                    'exception' => get_class($exception),
+                    'message' => $failureMessage,
+                ]);
+                AuditLog::record($actor, 'backup.restoration.failed', $run, [], [
+                    'identifier' => $run->identifier,
+                    'type' => $run->type,
+                    'error' => $failureMessage,
+                    'safety_backup_identifier' => $safetyBackup?->identifier,
+                    'rollback_failed' => $preserveWorkspace,
+                ], ['source' => 'backup-management']);
+
+                throw ValidationException::withMessages(['restore' => $failureMessage]);
+            }
+        } finally {
+            if ($workspace !== '' && ! $preserveWorkspace) {
+                $this->removeWorkspace($workspace);
+            }
+            $lock->release();
+        }
     }
 
     public function nextScheduledAt(
@@ -549,13 +844,23 @@ class BackupService
             return false;
         }
 
+        $scheduledAt = $this->latestScheduledAt($settings, $now);
+        if ($scheduledAt === null) {
+            return false;
+        }
+
+        return ! $settings->last_scheduled_at
+            || $scheduledAt->greaterThan(CarbonImmutable::instance($settings->last_scheduled_at));
+    }
+
+    private function latestScheduledAt(BackupSetting $settings, CarbonImmutable $now): ?CarbonImmutable
+    {
         if (in_array($settings->frequency, ['hours', 'days', 'weeks'], true)) {
             $anchor = $settings->schedule_anchor_at
                 ? CarbonImmutable::instance($settings->schedule_anchor_at)
-                : null;
-            $scheduledMinute = $now->startOfMinute();
-            if ($anchor === null || $scheduledMinute < $anchor->startOfMinute()) {
-                return false;
+                : $this->scheduleAnchor($settings, $now);
+            if ($anchor === null || $anchor > $now) {
+                return null;
             }
 
             $stepSeconds = match ($settings->frequency) {
@@ -563,15 +868,29 @@ class BackupService
                 'days' => $settings->interval * 86400,
                 'weeks' => $settings->interval * 7 * 86400,
             };
+            $elapsedSeconds = $now->getTimestamp() - $anchor->getTimestamp();
 
-            return ($scheduledMinute->getTimestamp() - $anchor->startOfMinute()->getTimestamp()) % $stepSeconds === 0;
+            return $anchor->addSeconds(intdiv($elapsedSeconds, $stepSeconds) * $stepSeconds);
         }
 
-        if ($now->format('H:i') !== substr($settings->execution_time, 0, 5)) {
-            return false;
+        $anchor = $settings->schedule_anchor_at
+            ? CarbonImmutable::instance($settings->schedule_anchor_at)
+            : null;
+        $hour = (int) substr($settings->execution_time, 0, 2);
+        $minute = (int) substr($settings->execution_time, 3, 2);
+        for ($offset = 0; $offset <= 3660; $offset++) {
+            $date = $now->startOfDay()->subDays($offset);
+            if (! $this->dateMatchesSchedule($date, $settings)) {
+                continue;
+            }
+
+            $candidate = $date->setTime($hour, $minute);
+            if ($candidate <= $now && ($anchor === null || $candidate >= $anchor)) {
+                return $candidate;
+            }
         }
 
-        return $this->dateMatchesSchedule($now, $settings);
+        return null;
     }
 
     /**
@@ -609,6 +928,8 @@ class BackupService
             'status' => $run->status,
             'created_at' => $run->started_at?->toIso8601String(),
             'completed_at' => $run->completed_at?->toIso8601String(),
+            'intended_scheduled_at' => $run->details['intended_scheduled_at'] ?? null,
+            'actual_execution_at' => $run->details['actual_execution_at'] ?? $run->started_at?->toIso8601String(),
             'size_bytes' => $run->size_bytes,
             'destination' => $run->details['destination'] ?? ($run->disk === 'backup_s3' ? 's3' : 'local'),
             'disk' => $run->disk,
@@ -679,7 +1000,8 @@ class BackupService
 
     private function storedFileExists(BackupRun $run): bool
     {
-        if (! $run->disk || ! $run->file_path) {
+        if (! in_array($run->disk, ['backup_local', 'backup_s3'], true)
+            || $run->file_path !== $run->identifier.'.zip') {
             return false;
         }
 
@@ -738,13 +1060,28 @@ class BackupService
 
     private function scheduleAnchor(BackupSetting $settings, CarbonImmutable $now): ?CarbonImmutable
     {
-        if (! in_array($settings->frequency, ['hours', 'days', 'weeks'], true)) {
-            return null;
-        }
-
         $hour = (int) substr($settings->execution_time, 0, 2);
         $minute = (int) substr($settings->execution_time, 3, 2);
         $candidate = $now->setTime($hour, $minute);
+
+        if (in_array($settings->frequency, ['daily', 'weekly', 'monthly'], true)) {
+            for ($offset = 0; $offset <= 366; $offset++) {
+                $date = $now->startOfDay()->addDays($offset);
+                if (! $this->dateMatchesSchedule($date, $settings)) {
+                    continue;
+                }
+                $candidate = $date->setTime($hour, $minute);
+                if ($candidate > $now) {
+                    return $candidate;
+                }
+            }
+
+            return null;
+        }
+
+        if (! in_array($settings->frequency, ['hours', 'days', 'weeks'], true)) {
+            return null;
+        }
 
         if ($settings->frequency === 'hours') {
             if ($candidate > $now) {
@@ -801,6 +1138,286 @@ class BackupService
     private function appendNotificationStatus(BackupRun $run, string $status): void
     {
         $run->update(['details' => array_merge($run->details ?? [], ['notification_status' => $status])]);
+    }
+
+    private function restoreWorkspace(BackupRun $run): string
+    {
+        if (! Str::isUuid($run->identifier)) {
+            throw ValidationException::withMessages(['backup' => 'The selected backup identifier is invalid.']);
+        }
+        $workspace = storage_path('app/private/backups/.working/restore-'.$run->identifier.'-'.str()->uuid());
+        if (! is_dir($workspace) && ! mkdir($workspace, 0700, true) && ! is_dir($workspace)) {
+            throw ValidationException::withMessages([
+                'restore' => 'A protected restoration workspace could not be created.',
+            ]);
+        }
+        if (! @chmod($workspace, 0700)) {
+            $this->removeWorkspace($workspace);
+            throw ValidationException::withMessages([
+                'restore' => 'The protected restoration workspace permissions could not be set.',
+            ]);
+        }
+
+        return $workspace;
+    }
+
+    private function persistRestoreState(
+        string $workspace,
+        BackupRun $run,
+        ?BackupRun $safetyBackup,
+        User $actor,
+    ): void {
+        $state = [
+            'version' => 1,
+            'status' => 'started',
+            'created_at' => now()->toIso8601String(),
+            'actor_id' => $actor->id,
+            'target' => ['identifier' => $run->identifier, 'type' => $run->type],
+            'safety_backup' => $safetyBackup ? [
+                'identifier' => $safetyBackup->identifier,
+                'type' => $safetyBackup->type,
+                'status' => $safetyBackup->status,
+                'disk' => $safetyBackup->disk,
+                'file_path' => $safetyBackup->file_path,
+                'size_bytes' => $safetyBackup->size_bytes,
+                'checksum' => $safetyBackup->checksum,
+                'encrypted' => $safetyBackup->encrypted,
+                'created_by' => $safetyBackup->created_by,
+                'details' => $safetyBackup->details,
+                'started_at' => $safetyBackup->started_at?->toIso8601String(),
+                'completed_at' => $safetyBackup->completed_at?->toIso8601String(),
+            ] : null,
+        ];
+        $path = $workspace.DIRECTORY_SEPARATOR.'restore-state.json';
+        if (file_put_contents($path, json_encode($state, JSON_THROW_ON_ERROR), LOCK_EX) === false
+            || ! @chmod($path, 0600)) {
+            throw new BackupException('The protected restoration recovery record could not be written.');
+        }
+    }
+
+    private function recoverInterruptedRestorations(): int
+    {
+        $lock = Cache::store('file')->lock('backup-management:execution', 86400);
+        if (! $lock->get()) {
+            return 0;
+        }
+
+        $recovered = 0;
+        $workingRoot = storage_path('app/private/backups/.working');
+        try {
+            if (! is_dir($workingRoot)) {
+                return 0;
+            }
+            $restoreDirectories = glob($workingRoot.DIRECTORY_SEPARATOR.'restore-*', GLOB_ONLYDIR) ?: [];
+            foreach ($restoreDirectories as $restoreDirectory) {
+                if (! is_dir($restoreDirectory) || is_link($restoreDirectory)
+                    || filemtime($restoreDirectory) > now()->subHour()->getTimestamp()) {
+                    continue;
+                }
+
+                $statePath = $restoreDirectory.DIRECTORY_SEPARATOR.'restore-state.json';
+                $stateContents = is_file($statePath) ? file_get_contents($statePath) : false;
+                if (! is_string($stateContents)) {
+                    continue;
+                }
+                try {
+                    $state = json_decode($stateContents, true, 512, JSON_THROW_ON_ERROR);
+                } catch (\JsonException $exception) {
+                    Log::warning('An interrupted restoration recovery record is invalid.', [
+                        'workspace' => basename($restoreDirectory),
+                        'message' => $exception->getMessage(),
+                    ]);
+                    continue;
+                }
+                if (! is_array($state) || ($state['version'] ?? null) !== 1 || ($state['status'] ?? null) !== 'started') {
+                    continue;
+                }
+
+                $actor = isset($state['actor_id']) ? User::query()->find($state['actor_id']) : null;
+                $targetIdentifier = (string) ($state['target']['identifier'] ?? '');
+                $targetType = (string) ($state['target']['type'] ?? 'unknown');
+                $safety = $state['safety_backup'] ?? null;
+                try {
+                    if (is_array($safety)) {
+                        $safetyRun = new BackupRun($safety);
+                        $archivePath = $this->stageVerifiedArchive($safetyRun, $restoreDirectory);
+                        $this->restorer->restore($safetyRun, $archivePath, $restoreDirectory);
+                        $safetyAttributes = $safety;
+                        BackupRun::query()->updateOrCreate(
+                            ['identifier' => $safetyRun->identifier],
+                            $safetyAttributes,
+                        );
+                        AuditLog::record($actor, 'backup.restoration.recovered', null, [], [
+                            'identifier' => $targetIdentifier,
+                            'type' => $targetType,
+                            'safety_backup_identifier' => $safetyRun->identifier,
+                        ], ['source' => 'backup-cleanup']);
+                        $this->removeWorkspace($restoreDirectory);
+                        $recovered++;
+                    } else {
+                        AuditLog::record($actor, 'backup.restoration.interrupted', null, [], [
+                            'identifier' => $targetIdentifier,
+                            'type' => $targetType,
+                            'recovery_required' => true,
+                        ], ['source' => 'backup-cleanup']);
+                        $state['status'] = 'interrupted';
+                        file_put_contents($statePath, json_encode($state, JSON_THROW_ON_ERROR), LOCK_EX);
+                        $recovered++;
+                    }
+                } catch (Throwable $exception) {
+                    Log::warning('An interrupted restoration could not be automatically recovered.', [
+                        'backup_identifier' => $targetIdentifier,
+                        'exception' => get_class($exception),
+                        'message' => $exception->getMessage(),
+                    ]);
+                    AuditLog::record($actor, 'backup.restoration.interrupted', null, [], [
+                        'identifier' => $targetIdentifier,
+                        'type' => $targetType,
+                        'recovery_required' => true,
+                        'recovery_error' => $exception->getMessage(),
+                    ], ['source' => 'backup-cleanup']);
+                    $state['status'] = 'recovery_failed';
+                    file_put_contents($statePath, json_encode($state, JSON_THROW_ON_ERROR), LOCK_EX);
+                    $recovered++;
+                }
+            }
+        } finally {
+            $lock->release();
+        }
+
+        return $recovered;
+    }
+
+    private function stageVerifiedArchive(BackupRun $run, string $workspace): string
+    {
+        if ($run->status !== 'succeeded'
+            || ! in_array($run->disk, ['backup_local', 'backup_s3'], true)
+            || $run->file_path !== $run->identifier.'.zip'
+            || ! is_string($run->checksum) || ! preg_match('/^[a-f0-9]{64}$/i', $run->checksum)) {
+            throw ValidationException::withMessages(['backup' => 'The selected backup is incomplete or has no verifiable checksum.']);
+        }
+
+        $disk = Storage::disk($run->disk);
+        $input = $disk->readStream($run->file_path);
+        if (! is_resource($input)) {
+            throw ValidationException::withMessages(['backup' => 'The selected backup archive is unavailable.']);
+        }
+        $archivePath = $workspace.DIRECTORY_SEPARATOR.'archive-'.hash('sha256', $run->identifier).'.zip';
+        $output = fopen($archivePath, 'xb');
+        if (! is_resource($output)) {
+            fclose($input);
+            throw ValidationException::withMessages(['backup' => 'The selected backup archive could not be staged securely.']);
+        }
+
+        try {
+            if (stream_copy_to_stream($input, $output) === false || ! fflush($output)) {
+                throw ValidationException::withMessages(['backup' => 'The selected backup archive could not be staged completely.']);
+            }
+        } finally {
+            fclose($input);
+            fclose($output);
+        }
+        if (! chmod($archivePath, 0600)) {
+            unlink($archivePath);
+            throw ValidationException::withMessages([
+                'backup' => 'The staged backup archive could not be protected with private file permissions.',
+            ]);
+        }
+
+        $checksum = hash_file('sha256', $archivePath);
+        if (! is_string($checksum) || ! hash_equals(strtolower($run->checksum), strtolower($checksum))) {
+            throw ValidationException::withMessages(['backup' => 'The selected backup checksum does not match its stored record.']);
+        }
+
+        return $archivePath;
+    }
+
+    /**
+     * @return array{available: bool, binary: string, message: string}
+     */
+    private function phpCliCapability(): array
+    {
+        if (! function_exists('proc_open') || ! is_file(PHP_BINARY)) {
+            return [
+                'available' => false,
+                'binary' => PHP_BINARY,
+                'message' => 'PHP CLI could not be probed because process execution is unavailable.',
+            ];
+        }
+
+        try {
+            $process = new Process([PHP_BINARY, '-r', 'echo PHP_SAPI;']);
+            $process->setTimeout(5);
+            $process->run();
+            $available = $process->isSuccessful() && trim($process->getOutput()) === 'cli';
+
+            return [
+                'available' => $available,
+                'binary' => PHP_BINARY,
+                'message' => $available
+                    ? 'A PHP CLI binary is available to the web process.'
+                    : 'The PHP binary available to the web process is not a CLI runtime.',
+            ];
+        } catch (Throwable $exception) {
+            return [
+                'available' => false,
+                'binary' => PHP_BINARY,
+                'message' => 'PHP CLI probe failed: '.$exception->getMessage(),
+            ];
+        }
+    }
+
+    /**
+     * @return list<array{archive_root: string, path: string, available: bool, message: string}>
+     */
+    private function storageRootCapabilities(): array
+    {
+        $roots = [];
+        foreach (config('backups.storage_roots', []) as $archiveRoot => $relativeRoot) {
+            $path = storage_path($relativeRoot);
+            $probe = $path;
+            $hasSymlink = false;
+            while ($probe !== dirname($probe)) {
+                if (is_link($probe)) {
+                    $hasSymlink = true;
+                    break;
+                }
+                if (file_exists($probe)) {
+                    break;
+                }
+                $probe = dirname($probe);
+            }
+            $available = ! $hasSymlink && is_dir($probe) && is_writable($probe);
+            $roots[] = [
+                'archive_root' => $archiveRoot,
+                'path' => $path,
+                'available' => $available,
+                'message' => $available
+                    ? 'The configured storage root is writable or can be created.'
+                    : 'The configured storage root is unavailable, unwritable, or contains a symbolic link.',
+            ];
+        }
+
+        return $roots;
+    }
+
+    private function storageRestoreAvailable(?array $rootCapabilities = null): bool
+    {
+        $rootCapabilities ??= $this->storageRootCapabilities();
+
+        return class_exists(\ZipArchive::class)
+            && $this->backupWorkspaceAvailable()
+            && $rootCapabilities !== []
+            && collect($rootCapabilities)->every(fn (array $root): bool => $root['available']);
+    }
+
+    private function backupWorkspaceAvailable(): bool
+    {
+        $workspacePath = storage_path('app/private/backups');
+
+        return is_dir($workspacePath)
+            ? is_writable($workspacePath)
+            : is_writable(dirname($workspacePath));
     }
 
     private function removeWorkspace(string $workspace): void

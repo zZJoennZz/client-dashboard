@@ -29,6 +29,7 @@ class BackupArchiveBuilder
             'identifier' => $run->identifier,
             'type' => $run->type,
             'created_at' => $run->started_at->toIso8601String(),
+            'laravel_version' => app()->version(),
             'database_driver' => null,
             'contents' => [],
             'encrypted' => $encrypt,
@@ -99,17 +100,13 @@ class BackupArchiveBuilder
 
     private function addStorageFiles(ZipArchive $zip, bool $encrypt): array
     {
-        $roots = [
-            'storage/app/private/businesses' => storage_path('app/private/businesses'),
-            'storage/app/private/admin' => storage_path('app/private/admin'),
-            'storage/app/private/member' => storage_path('app/private/member'),
-            'storage/app/public/branding' => storage_path('app/public/branding'),
-            'storage/app/public/img' => storage_path('app/public/img'),
-        ];
+        $roots = config('backups.storage_roots', []);
         $contents = [];
+        $includedFiles = [];
 
-        foreach ($roots as $archiveRoot => $sourceRoot) {
-            if (! is_dir($sourceRoot)) {
+        foreach ($roots as $archiveRoot => $relativeSourceRoot) {
+            $sourceRoot = storage_path($relativeSourceRoot);
+            if (! is_dir($sourceRoot) || $this->containsSymlink($sourceRoot)) {
                 continue;
             }
 
@@ -127,6 +124,15 @@ class BackupArchiveBuilder
                     '/',
                     substr($file->getPathname(), strlen($sourceRoot) + 1),
                 );
+                if ($this->isRegenerablePath($relativePath)) {
+                    continue;
+                }
+
+                $realPath = realpath($file->getPathname());
+                if ($realPath === false || isset($includedFiles[$realPath])) {
+                    continue;
+                }
+                $includedFiles[$realPath] = true;
                 $entryName = $archiveRoot.'/'.$relativePath;
                 $this->addFile($zip, $file->getPathname(), $entryName, $encrypt);
                 $contents[] = $entryName;
@@ -134,6 +140,32 @@ class BackupArchiveBuilder
         }
 
         return $contents;
+    }
+
+    private function isRegenerablePath(string $relativePath): bool
+    {
+        foreach (explode('/', strtolower($relativePath)) as $segment) {
+            if (in_array($segment, ['cache', 'caches', 'sessions', 'logs', 'tmp', 'temp'], true)
+                || str_ends_with($segment, '.tmp')
+                || str_ends_with($segment, '.part')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function containsSymlink(string $path): bool
+    {
+        $current = $path;
+        while ($current !== dirname($current)) {
+            if (is_link($current)) {
+                return true;
+            }
+            $current = dirname($current);
+        }
+
+        return false;
     }
 
     private function addFile(ZipArchive $zip, string $source, string $entryName, bool $encrypt): void

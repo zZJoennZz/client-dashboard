@@ -124,8 +124,34 @@ class SuperAdminBackupController extends Controller
         );
     }
 
+    public function inspect(BackupRun $backupRun): JsonResponse
+    {
+        return response()->json($this->backups->inspectRestore($backupRun));
+    }
+
+    public function restore(BackupRun $backupRun, Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'confirmation' => ['required', 'string', 'max:255'],
+        ]);
+        $result = $this->backups->restore($backupRun, $request->user(), $data['confirmation']);
+
+        return response()->json([
+            'message' => 'The backup restoration completed successfully.',
+            'restoration' => $result,
+        ]);
+    }
+
     public function destroy(BackupRun $backupRun, Request $request): JsonResponse
     {
+        $data = $request->validate([
+            'confirmation' => ['required', 'string', 'max:255'],
+        ]);
+        if ($data['confirmation'] !== 'DELETE '.$backupRun->identifier) {
+            throw ValidationException::withMessages([
+                'confirmation' => 'Type DELETE followed by the backup identifier to confirm this destructive operation.',
+            ]);
+        }
         $this->backups->delete($backupRun, $request->user());
 
         return response()->json(['message' => 'Backup archive deleted.']);

@@ -64,6 +64,12 @@ export default function BackupManagement({ url, settingsUrl, runUrl, requestJson
     const [notice, setNotice] = useState('');
     const [expanded, setExpanded] = useState('');
     const [page, setPage] = useState(1);
+    const [inspections, setInspections] = useState({});
+    const [inspecting, setInspecting] = useState('');
+    const [selectedRestore, setSelectedRestore] = useState(null);
+    const [restoreConfirmation, setRestoreConfirmation] = useState('');
+    const [restoreAcknowledged, setRestoreAcknowledged] = useState(false);
+    const [restoring, setRestoring] = useState(false);
 
     async function refresh(requestedPage = page) {
         setLoading(true);
@@ -119,12 +125,59 @@ export default function BackupManagement({ url, settingsUrl, runUrl, requestJson
         setError('');
         setNotice('');
         try {
-            const result = await requestJson(`${url}/${backup.id}`, { method: 'DELETE' });
+            const result = await requestJson(`${url}/${backup.id}`, {
+                method: 'DELETE',
+                body: JSON.stringify({ confirmation: `DELETE ${backup.identifier}` }),
+            });
             setNotice(result.message || 'Backup deleted.');
             setPage(1);
             await refresh(1);
         } catch (requestError) {
             setError(requestError.message || 'Backup could not be deleted.');
+        }
+    }
+
+    async function inspectBackup(backup) {
+        setExpanded(backup.identifier);
+        setInspecting(backup.identifier);
+        setError('');
+        try {
+            const result = await requestJson(`${url}/${backup.id}/inspect`);
+            setInspections((current) => ({ ...current, [backup.identifier]: result }));
+        } catch (requestError) {
+            setInspections((current) => ({ ...current, [backup.identifier]: { error: requestError.message } }));
+            setError(requestError.message || 'Backup integrity could not be verified.');
+        } finally {
+            setInspecting('');
+        }
+    }
+
+    function openRestore(backup) {
+        setSelectedRestore(backup);
+        setRestoreConfirmation('');
+        setRestoreAcknowledged(false);
+        setError('');
+    }
+
+    async function restoreBackup() {
+        if (!selectedRestore) return;
+        setRestoring(true);
+        setError('');
+        setNotice('');
+        try {
+            const result = await requestJson(`${url}/${selectedRestore.id}/restore`, {
+                method: 'POST',
+                body: JSON.stringify({ confirmation: restoreConfirmation }),
+            });
+            setNotice(result.message || 'Backup restoration completed.');
+            setSelectedRestore(null);
+            setPage(1);
+            await refresh(1);
+        } catch (requestError) {
+            await refresh();
+            setError(requestError.message || 'Backup restoration failed. Review the restoration history.');
+        } finally {
+            setRestoring(false);
         }
     }
 
@@ -141,6 +194,10 @@ export default function BackupManagement({ url, settingsUrl, runUrl, requestJson
     const overview = data?.overview;
     const capabilities = data?.capabilities;
     const history = data?.history?.data ?? [];
+    const restorationHistory = data?.restoration_history ?? [];
+    const canRestoreType = (type) => type === 'database'
+        ? capabilities?.restoration?.database_available === true
+        : type === 'storage' && capabilities?.restoration?.storage_available === true;
 
     if (loading && !data) return <p role="status" className="rounded-xl border border-[var(--rr-border)] bg-white p-6 text-sm">Loading backup management…</p>;
 
@@ -158,6 +215,29 @@ export default function BackupManagement({ url, settingsUrl, runUrl, requestJson
             {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</div>}
             {notice && <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</div>}
 
+            {selectedRestore && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4" role="presentation">
+                <section role="dialog" aria-modal="true" aria-labelledby="restore-dialog-title" className="w-full max-w-xl rounded-xl bg-white p-5 shadow-2xl sm:p-6">
+                    <h3 id="restore-dialog-title" className="text-xl font-semibold">Confirm backup restoration</h3>
+                    <p className="mt-3 text-sm leading-6 text-red-800">
+                        {selectedRestore.type === 'database'
+                            ? 'This overwrites the current database. A safety database backup will be created first. Pause incoming writes using host-level traffic controls while keeping this administrator route accessible.'
+                            : 'Files in the selected upload locations may be overwritten by this archive.'}
+                    </p>
+                    <p className="mt-3 break-all rounded-lg bg-[var(--rr-neutral-light)] p-3 font-mono text-xs">{selectedRestore.identifier}</p>
+                    <label className="mt-4 flex items-start gap-3 text-sm">
+                        <input type="checkbox" checked={restoreAcknowledged} onChange={(event) => setRestoreAcknowledged(event.target.checked)} className="mt-1 h-4 w-4 rounded border-[var(--rr-border)] text-[var(--rr-primary)]" />
+                        <span>I understand this restoration overwrites existing data and have reviewed the backup details.</span>
+                    </label>
+                    <Field label={`Type RESTORE ${selectedRestore.identifier} to continue`}>
+                        <input className={inputClass} value={restoreConfirmation} onChange={(event) => setRestoreConfirmation(event.target.value)} autoComplete="off" />
+                    </Field>
+                    <div className="mt-5 flex flex-wrap justify-end gap-2">
+                        <button type="button" disabled={restoring} onClick={() => setSelectedRestore(null)} className="min-h-11 rounded-lg border border-[var(--rr-border)] px-4 text-sm font-semibold">Cancel</button>
+                        <button type="button" disabled={restoring || !restoreAcknowledged || restoreConfirmation !== `RESTORE ${selectedRestore.identifier}`} onClick={restoreBackup} className="min-h-11 rounded-lg bg-red-700 px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">{restoring ? 'Restoring…' : 'Restore backup'}</button>
+                    </div>
+                </section>
+            </div>}
+
             {overview && <>
                 <section aria-label="Backup overview" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                     <div className="rounded-xl border border-[var(--rr-border)] bg-white p-4">
@@ -173,6 +253,7 @@ export default function BackupManagement({ url, settingsUrl, runUrl, requestJson
                     <div className="rounded-xl border border-[var(--rr-border)] bg-white p-4">
                         <p className="text-xs text-[var(--rr-neutral-mid)]">Next scheduled backup</p>
                         <p className="mt-2 text-sm font-semibold">{formatDate(overview.next_scheduled_backup)}</p>
+                        {overview.missed_scheduled_backup && <p className="mt-1 text-xs font-semibold text-amber-800">An overdue schedule is waiting for the next scheduler invocation.</p>}
                         <p className="mt-1 text-xs text-[var(--rr-neutral-mid)]">Stored archives: {overview.stored_backup_count} · Latest size: {formatBytes(overview.latest_size_bytes)}</p>
                     </div>
                     <div className="rounded-xl border border-[var(--rr-border)] bg-white p-4">
@@ -183,10 +264,32 @@ export default function BackupManagement({ url, settingsUrl, runUrl, requestJson
                 </section>
 
                 <section className="rounded-xl border border-[var(--rr-border)] bg-white p-5 sm:p-6">
+                    <h3 className="text-lg font-semibold">Hosting capabilities and backup coverage</h3>
+                    <p className="mt-1 text-sm text-[var(--rr-neutral-mid)]">Persistent private uploads and public assets are archived with their storage-relative paths. Temporary files, caches, sessions, and logs are excluded.</p>
+                    <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                        {[
+                            ['PHP CLI', capabilities?.php_cli],
+                            ['PHP ZipArchive', { available: capabilities?.zip, message: capabilities?.zip ? 'Archive validation and ZIP operations are available.' : 'Enable the PHP Zip extension.' }],
+                            ['Database export', { available: capabilities?.database?.available, message: `${capabilities?.database?.driver ?? 'Database'} · ${capabilities?.database?.utility ?? 'Required export utility unavailable'}` }],
+                            ['Database restore', { available: capabilities?.restoration?.database_available, message: capabilities?.restoration?.database_message ?? (capabilities?.database?.restore_utility ? `Restore utility: ${capabilities.database.restore_utility}` : 'The configured database import utility is unavailable.') }],
+                            ['Storage restore', { available: capabilities?.restoration?.storage_available, message: capabilities?.workspace?.message }],
+                            ['Protected workspace', capabilities?.workspace],
+                            ['Process execution', { available: capabilities?.process_control, message: capabilities?.process_control ? 'proc_open is available.' : 'Enable proc_open for database utilities.' }],
+                            ['SQLite3', { available: capabilities?.sqlite3, message: capabilities?.sqlite3 ? 'The PHP SQLite3 extension is loaded.' : 'SQLite export and restoration require the PHP SQLite3 extension.' }],
+                        ].map(([label, capability]) => <div key={label} className="rounded-lg border border-[var(--rr-border)] p-3">
+                            <p className={`text-sm font-semibold ${capability?.available ? 'text-emerald-800' : 'text-amber-800'}`}>{capability?.available ? 'Available' : 'Unavailable'} · {label}</p>
+                            <p className="mt-1 break-words text-xs text-[var(--rr-neutral-mid)]">{capability?.message ?? 'Hosting capability could not be confirmed.'}</p>
+                        </div>)}
+                    </div>
+                    <p className="mt-3 text-xs leading-5 text-[var(--rr-neutral-mid)]">PHP limits: {capabilities?.runtime?.max_execution_time ?? 'unknown'}s execution · {capabilities?.runtime?.memory_limit ?? 'unknown'} memory · {formatBytes(capabilities?.runtime?.temporary_disk_free_bytes)} free under storage.</p>
+                    <p className="mt-2 break-words text-xs text-[var(--rr-neutral-mid)]">Storage roots: {(capabilities?.storage_roots ?? []).map((root) => `${root.archive_root} (${root.available ? 'writable' : 'unavailable'})`).join(', ') || 'None configured'}</p>
+                </section>
+
+                <section className="rounded-xl border border-[var(--rr-border)] bg-white p-5 sm:p-6">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                         <div>
                             <h3 className="text-lg font-semibold">Automated backup schedule</h3>
-                            <p className="mt-1 text-sm text-[var(--rr-neutral-mid)]">Schedule changes are read dynamically by Laravel’s scheduler; no deployment is required.</p>
+                            <p className="mt-1 text-sm text-[var(--rr-neutral-mid)]">Laravel checks for overdue schedules every minute and claims each intended run once.</p>
                         </div>
                         <span className={`rounded-full px-3 py-1 text-xs font-bold ${settings.automated_enabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-700'}`}>Automated backups {settings.automated_enabled ? 'ON' : 'OFF'}</span>
                     </div>
@@ -274,15 +377,15 @@ export default function BackupManagement({ url, settingsUrl, runUrl, requestJson
                     </div>
                     <div className="mt-4 flex flex-wrap gap-2">
                         {[
-                            ['database', 'Database backup', settings.database_enabled],
-                            ['storage', 'Uploaded files backup', settings.storage_enabled],
-                            ['full', 'Complete backup', settings.database_enabled || settings.storage_enabled],
-                        ].map(([type, label, enabled]) => <button key={type} type="button" disabled={!canWrite || !settings.enabled || !enabled || running !== ''} onClick={() => runBackup(type)} className="min-h-11 rounded-lg border border-[var(--rr-border)] px-4 text-sm font-semibold hover:bg-[var(--rr-neutral-light)] disabled:cursor-not-allowed disabled:opacity-50">
+                            ['database', 'Database backup', settings.database_enabled, capabilities?.database?.available && capabilities?.workspace?.available],
+                            ['storage', 'Uploaded files backup', settings.storage_enabled, capabilities?.zip && capabilities?.workspace?.available],
+                            ['full', 'Complete backup', settings.database_enabled || settings.storage_enabled, (!settings.database_enabled || capabilities?.database?.available) && (!settings.storage_enabled || capabilities?.zip) && capabilities?.workspace?.available],
+                        ].map(([type, label, enabled, capable]) => <button key={type} type="button" disabled={!canWrite || !settings.enabled || !enabled || !capable || !overview?.destination?.available || running !== ''} onClick={() => runBackup(type)} className="min-h-11 rounded-lg border border-[var(--rr-border)] px-4 text-sm font-semibold hover:bg-[var(--rr-neutral-light)] disabled:cursor-not-allowed disabled:opacity-50">
                             {running === type ? 'Running…' : label}
                         </button>)}
                     </div>
                     {!settings.enabled && <p className="mt-3 text-xs text-amber-700">Enable the backup system to run manual backups. Turning automation off alone does not disable manual backups.</p>}
-                    <p className="mt-4 text-xs leading-5 text-[var(--rr-neutral-mid)]">Restore is not offered as an in-dashboard action. Use the documented integrity-checked manual recovery procedure so a database overwrite can be reviewed and confirmed on the hosting account.</p>
+                    <p className="mt-4 text-xs leading-5 text-[var(--rr-neutral-mid)]">A restore action appears only after an archive passes checksum, format, manifest, and integrity validation. Database restore creates a safety backup and requires typed confirmation.</p>
                 </section>
             </>}
 
@@ -308,9 +411,10 @@ export default function BackupManagement({ url, settingsUrl, runUrl, requestJson
                                     <td className="px-2 py-3"><span className={`rounded-full px-2 py-1 text-xs font-semibold ${backup.status === 'succeeded' ? 'bg-emerald-100 text-emerald-800' : backup.status === 'failed' ? 'bg-red-100 text-red-800' : 'bg-slate-100 text-slate-700'}`}>{backup.status}</span></td>
                                     <td className="px-2 py-3">
                                         <div className="flex flex-wrap gap-2">
-                                            <button type="button" onClick={() => setExpanded(expanded === backup.identifier ? '' : backup.identifier)} className="text-xs font-semibold text-[var(--rr-primary)] underline">Details</button>
+                                            <button type="button" onClick={() => inspectBackup(backup)} className="text-xs font-semibold text-[var(--rr-primary)] underline">{inspecting === backup.identifier ? 'Verifying…' : 'Verify & details'}</button>
                                             {backup.available && <a className="text-xs font-semibold text-[var(--rr-primary)] underline" href={`${url}/${backup.id}/download`}>Download</a>}
                                             {canWrite && backup.available && <button type="button" onClick={() => deleteBackup(backup)} className="text-xs font-semibold text-red-700 underline">Delete</button>}
+                                            {canWrite && backup.available && inspections[backup.identifier]?.integrity?.valid && canRestoreType(backup.type) && <button type="button" onClick={() => openRestore(backup)} className="text-xs font-semibold text-red-700 underline">Restore</button>}
                                         </div>
                                     </td>
                                 </tr>
@@ -319,6 +423,13 @@ export default function BackupManagement({ url, settingsUrl, runUrl, requestJson
                                         <div><dt className="font-semibold">Finished</dt><dd className="mt-1">{formatDate(backup.completed_at)}</dd></div>
                                         <div><dt className="font-semibold">SHA-256</dt><dd className="mt-1 break-all font-mono">{backup.checksum ?? 'Not available'}</dd></div>
                                         <div><dt className="font-semibold">Triggered by</dt><dd className="mt-1">{backup.created_by ?? 'Scheduler'}</dd></div>
+                                        <div><dt className="font-semibold">Intended scheduled execution</dt><dd className="mt-1">{formatDate(backup.intended_scheduled_at)}</dd></div>
+                                        <div><dt className="font-semibold">Actual execution</dt><dd className="mt-1">{formatDate(backup.actual_execution_at)}</dd></div>
+                                        <div><dt className="font-semibold">Integrity</dt><dd className={`mt-1 font-semibold ${inspections[backup.identifier]?.integrity?.valid ? 'text-emerald-800' : 'text-amber-800'}`}>
+                                            {inspections[backup.identifier]?.integrity?.valid
+                                                ? `Verified · ${inspections[backup.identifier].manifest.file_count} payload file(s) · ${inspections[backup.identifier].manifest.database_driver ?? backup.type}`
+                                                : inspections[backup.identifier]?.error ?? 'Not checked yet'}
+                                        </dd></div>
                                         <div><dt className="font-semibold">Execution details</dt><dd className="mt-1 break-words">{backup.error_message ?? backup.details?.cleanup_error ?? backup.details?.recovery_error ?? (backup.details?.partial_cleanup_failure ? 'An incomplete archive could not be removed from its destination.' : null) ?? backup.details?.notification_status ?? 'No errors recorded.'}</dd></div>
                                     </dl>
                                 </td></tr>}
@@ -333,6 +444,17 @@ export default function BackupManagement({ url, settingsUrl, runUrl, requestJson
                         <button type="button" disabled={page >= data.history.last_page || loading} onClick={() => setPage((current) => current + 1)} className="min-h-10 rounded-lg border border-[var(--rr-border)] px-3 text-sm disabled:opacity-50">Next</button>
                     </div>
                 </div>}
+            </section>
+
+            <section className="rounded-xl border border-[var(--rr-border)] bg-white p-5 sm:p-6">
+                <h3 className="text-lg font-semibold">Restoration history</h3>
+                <p className="mt-1 text-sm text-[var(--rr-neutral-mid)]">Restoration attempts are recorded in the existing audit log.</p>
+                {!restorationHistory.length ? <p className="mt-4 rounded-lg bg-[var(--rr-neutral-light)] p-4 text-sm text-[var(--rr-neutral-mid)]">No restoration activity recorded.</p> : <ul className="mt-4 divide-y divide-[var(--rr-border)]">
+                    {restorationHistory.map((entry, index) => <li key={`${entry.action}-${entry.created_at}-${index}`} className="flex flex-wrap justify-between gap-2 py-3 text-sm">
+                        <div><p className="font-semibold">{entry.action.replaceAll('.', ' ')}</p><p className="mt-1 break-all font-mono text-xs text-[var(--rr-neutral-mid)]">{entry.details?.identifier ?? 'Backup identifier unavailable'} · {entry.actor ?? 'System'}</p></div>
+                        <time className="text-xs text-[var(--rr-neutral-mid)]">{formatDate(entry.created_at)}</time>
+                    </li>)}
+                </ul>}
             </section>
         </div>
     );

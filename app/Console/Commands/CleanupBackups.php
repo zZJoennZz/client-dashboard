@@ -14,7 +14,7 @@ class CleanupBackups extends Command
     public function handle(BackupService $backups): int
     {
         $result = $backups->cleanup();
-        $this->info("Deleted {$result['deleted']} expired backup(s); retained {$result['retained']}; recovered {$result['interrupted']} interrupted run(s).");
+        $this->info("Deleted {$result['deleted']} expired backup(s); retained {$result['retained']}; recovered or flagged {$result['interrupted']} interrupted operation(s).");
 
         if ($result['failures'] > 0) {
             $this->error("{$result['failures']} backup archive(s) could not be removed.");

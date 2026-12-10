@@ -6,14 +6,19 @@ use App\Models\BackupRun;
 use App\Models\BackupSetting;
 use App\Models\User;
 use App\Services\Backups\BackupArchiveBuilder;
+use App\Services\Backups\BackupException;
+use App\Services\Backups\BackupRestorer;
+use App\Services\Backups\DatabaseDumpExporter;
 use App\Services\Backups\BackupService;
 use Carbon\Carbon as CarbonClock;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\File;
 use Mockery;
 use Tests\TestCase;
+use ZipArchive;
 
 class BackupManagementTest extends TestCase
 {
@@ -82,7 +87,9 @@ class BackupManagementTest extends TestCase
 
         $service = app(BackupService::class);
         $this->assertTrue($service->isDue($settings, CarbonImmutable::parse('1970-01-08 04:20:00', 'UTC')));
-        $this->assertFalse($service->isDue($settings, CarbonImmutable::parse('1970-01-15 04:20:00', 'UTC')));
+        $this->assertTrue($service->isDue($settings, CarbonImmutable::parse('1970-01-15 04:20:00', 'UTC')));
+        $settings->last_scheduled_at = CarbonImmutable::parse('1970-01-15 04:20:00', 'UTC');
+        $this->assertFalse($service->isDue($settings, CarbonImmutable::parse('1970-01-15 04:20:12', 'UTC')));
         $this->assertSame(
             '1970-01-29 04:20:00',
             $service->nextScheduledAt($settings, CarbonImmutable::parse('1970-01-08 04:21:00', 'UTC'))?->format('Y-m-d H:i:s'),
@@ -106,6 +113,8 @@ class BackupManagementTest extends TestCase
             $service->nextScheduledAt($settings, CarbonImmutable::parse('1970-01-08 15:39:00', 'UTC'))?->format('Y-m-d H:i:s'),
         );
         $this->assertTrue($service->isDue($settings, CarbonImmutable::parse('1970-01-08 19:20:37', 'UTC')));
+        $this->assertTrue($service->isDue($settings, CarbonImmutable::parse('1970-01-08 20:20:00', 'UTC')));
+        $settings->last_scheduled_at = CarbonImmutable::parse('1970-01-08 19:20:00', 'UTC');
         $this->assertFalse($service->isDue($settings, CarbonImmutable::parse('1970-01-08 20:20:00', 'UTC')));
     }
 
@@ -128,12 +137,20 @@ class BackupManagementTest extends TestCase
             ->assertOk();
         $this->assertDatabaseHas('audit_logs', ['action' => 'backup.downloaded', 'user_id' => $administrator->id]);
 
-        $this->deleteJson(route('super-admin.backups.destroy', $first))
+        $this->deleteJson(route('super-admin.backups.destroy', $first), [
+            'confirmation' => 'DELETE wrong-identifier',
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('confirmation');
+        $this->deleteJson(route('super-admin.backups.destroy', $first), [
+            'confirmation' => 'DELETE '.$first->identifier,
+        ])
             ->assertUnprocessable()
             ->assertJsonValidationErrors('backup');
 
         $this->postJson(route('super-admin.backups.run'), ['type' => 'storage'])->assertOk();
-        $this->deleteJson(route('super-admin.backups.destroy', $first))->assertOk();
+        $this->deleteJson(route('super-admin.backups.destroy', $first), [
+            'confirmation' => 'DELETE '.$first->identifier,
+        ])->assertOk();
         $this->assertDatabaseHas('backup_runs', ['id' => $first->id, 'status' => 'deleted', 'file_path' => null]);
     }
 
@@ -155,7 +172,7 @@ class BackupManagementTest extends TestCase
     {
         Storage::fake('backup_local');
         $administrator = User::factory()->superAdmin()->create();
-        $lock = Cache::lock('backup-management:execution', 60);
+        $lock = Cache::store('file')->lock('backup-management:execution', 60);
         $this->assertTrue($lock->get());
 
         try {
@@ -196,6 +213,448 @@ class BackupManagementTest extends TestCase
         } finally {
             CarbonClock::setTestNow();
         }
+    }
+
+    public function test_missed_schedule_runs_once_and_records_intended_and_actual_times(): void
+    {
+        Storage::fake('backup_local');
+        $this->mockArchiveBuilder();
+        $setting = BackupSetting::current();
+        $setting->update([
+            'automated_enabled' => true,
+            'database_enabled' => false,
+            'storage_enabled' => true,
+            'frequency' => 'daily',
+            'execution_time' => '04:20:00',
+            'schedule_anchor_at' => CarbonImmutable::parse('2026-12-10 04:20:00', 'UTC'),
+            'last_scheduled_at' => null,
+        ]);
+        CarbonClock::setTestNow(CarbonImmutable::parse('2026-12-10 06:12:30', 'UTC'));
+
+        try {
+            $runs = app(BackupService::class)->runScheduled();
+            $this->assertCount(1, $runs);
+            $this->assertSame('2026-12-10T04:20:00+00:00', $runs[0]->details['intended_scheduled_at']);
+            $this->assertSame('2026-12-10T06:12:30+00:00', $runs[0]->details['actual_execution_at']);
+            $this->assertSame([], app(BackupService::class)->runScheduled());
+            $this->assertDatabaseCount('backup_runs', 1);
+        } finally {
+            CarbonClock::setTestNow();
+        }
+    }
+
+    public function test_changing_schedule_does_not_run_an_old_due_slot_or_duplicate_a_claimed_slot(): void
+    {
+        Storage::fake('backup_local');
+        $this->mockArchiveBuilder();
+        $administrator = User::factory()->superAdmin()->create();
+        CarbonClock::setTestNow(CarbonImmutable::parse('2026-12-10 06:00:00', 'UTC'));
+        try {
+            $this->actingAs($administrator)
+                ->putJson(route('super-admin.backups.settings.update'), $this->settingsPayload([
+                    'automated_enabled' => true,
+                    'database_enabled' => false,
+                    'storage_enabled' => true,
+                    'execution_time' => '07:00',
+                ]))->assertOk();
+
+            $setting = BackupSetting::current()->fresh();
+            $this->assertSame('2026-12-10 07:00:00', $setting->schedule_anchor_at?->format('Y-m-d H:i:s'));
+            $this->assertSame([], app(BackupService::class)->runScheduled());
+            $this->assertSame([], app(BackupService::class)->runScheduled());
+            $this->assertDatabaseCount('backup_runs', 0);
+
+            CarbonClock::setTestNow(CarbonImmutable::parse('2026-12-10 07:01:00', 'UTC'));
+            $runs = app(BackupService::class)->runScheduled();
+            $this->assertCount(1, $runs);
+            $this->assertSame([], app(BackupService::class)->runScheduled());
+        } finally {
+            CarbonClock::setTestNow();
+        }
+    }
+
+    public function test_storage_backup_is_inspected_and_restored_to_its_configured_upload_root(): void
+    {
+        Storage::fake('backup_local');
+        config(['backups.storage_roots' => [
+            'storage/app/private/businesses' => 'framework/testing/restored-businesses',
+        ]]);
+        $administrator = User::factory()->superAdmin()->create();
+        $backup = $this->storeArchive('storage', [
+            'storage/app/private/businesses/42/logo.txt' => 'restored logo',
+        ]);
+
+        $this->actingAs($administrator)->getJson(route('super-admin.backups.inspect', $backup))
+            ->assertOk()
+            ->assertJsonPath('integrity.valid', true)
+            ->assertJsonPath('manifest.file_count', 1);
+        $this->postJson(route('super-admin.backups.restore', $backup), [
+            'confirmation' => 'RESTORE '.$backup->identifier,
+        ])->assertOk()
+            ->assertJsonPath('restoration.status', 'succeeded')
+            ->assertJsonPath('restoration.restored_files', 1);
+
+        $this->assertSame(
+            'restored logo',
+            file_get_contents(storage_path('framework/testing/restored-businesses/42/logo.txt')),
+        );
+        $this->assertDatabaseHas('audit_logs', ['action' => 'backup.restoration.succeeded']);
+    }
+
+    public function test_database_restore_creates_and_preserves_a_safety_backup(): void
+    {
+        Storage::fake('backup_local');
+        $administrator = User::factory()->superAdmin()->create();
+        $driver = app(DatabaseDumpExporter::class)->capability()['driver'];
+        $backup = $this->storeArchive(
+            'database',
+            [$driver === 'sqlite' ? 'database.sqlite' : 'database.sql' => 'database dump'],
+            databaseDriver: $driver,
+        );
+        $exporter = Mockery::mock(DatabaseDumpExporter::class);
+        $exporter->shouldReceive('capability')->atLeast()->once()->andReturn([
+            'available' => true,
+            'driver' => $driver,
+            'utility' => 'test-exporter',
+            'restore_available' => true,
+            'restore_utility' => 'test-importer',
+        ]);
+        $exporter->shouldReceive('export')->once()->andReturnUsing(function (string $destination) use ($driver): array {
+            file_put_contents($destination, 'current database safety dump');
+
+            return ['file' => $destination, 'driver' => $driver];
+        });
+        $exporter->shouldReceive('restore')->once()->andReturnUsing(function () use ($backup): void {
+            BackupRun::query()->where('identifier', '!=', $backup->identifier)->delete();
+        });
+        $this->app->instance(DatabaseDumpExporter::class, $exporter);
+
+        $response = $this->actingAs($administrator)->postJson(route('super-admin.backups.restore', $backup), [
+            'confirmation' => 'RESTORE '.$backup->identifier,
+        ])->assertOk()
+            ->assertJsonPath('restoration.status', 'succeeded');
+        $safetyIdentifier = $response->json('restoration.safety_backup_identifier');
+
+        $this->assertNotEmpty($safetyIdentifier);
+        $this->assertDatabaseHas('backup_runs', [
+            'identifier' => $safetyIdentifier,
+            'type' => 'database',
+            'status' => 'succeeded',
+        ]);
+        $this->assertDatabaseHas('audit_logs', ['action' => 'backup.safety_created']);
+        $this->assertDatabaseHas('audit_logs', ['action' => 'backup.restoration.succeeded']);
+    }
+
+    public function test_failed_database_import_rolls_back_from_the_safety_backup(): void
+    {
+        Storage::fake('backup_local');
+        $administrator = User::factory()->superAdmin()->create();
+        $driver = app(DatabaseDumpExporter::class)->capability()['driver'];
+        $backup = $this->storeArchive(
+            'database',
+            [$driver === 'sqlite' ? 'database.sqlite' : 'database.sql' => 'target database'],
+            databaseDriver: $driver,
+        );
+        $exporter = Mockery::mock(DatabaseDumpExporter::class);
+        $exporter->shouldReceive('capability')->atLeast()->once()->andReturn([
+            'available' => true,
+            'driver' => $driver,
+            'utility' => 'test-exporter',
+            'restore_available' => true,
+            'restore_utility' => 'test-importer',
+        ]);
+        $exporter->shouldReceive('export')->once()->andReturnUsing(function (string $destination) use ($driver): array {
+            file_put_contents($destination, 'current database safety dump');
+
+            return ['file' => $destination, 'driver' => $driver];
+        });
+        $importAttempt = 0;
+        $exporter->shouldReceive('restore')->twice()->andReturnUsing(function () use (&$importAttempt): void {
+            $importAttempt++;
+            if ($importAttempt === 1) {
+                throw new BackupException('The target database import was interrupted.');
+            }
+        });
+        $this->app->instance(DatabaseDumpExporter::class, $exporter);
+
+        $this->actingAs($administrator)->postJson(route('super-admin.backups.restore', $backup), [
+            'confirmation' => 'RESTORE '.$backup->identifier,
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('restore')
+            ->assertJsonPath('errors.restore.0', 'The target database import was interrupted.');
+
+        $this->assertSame(2, $importAttempt);
+        $this->assertDatabaseHas('audit_logs', ['action' => 'backup.restoration.rolled_back']);
+        $this->assertDatabaseHas('audit_logs', ['action' => 'backup.restoration.failed']);
+        $this->assertSame([], glob(storage_path('app/private/backups/.working/restore-'.$backup->identifier.'-*'), GLOB_ONLYDIR));
+    }
+
+    public function test_invalid_archives_and_checksum_mismatches_cannot_be_restored(): void
+    {
+        Storage::fake('backup_local');
+        $administrator = User::factory()->superAdmin()->create();
+        $backup = $this->storeArchive('storage', [
+            'storage/app/private/businesses/logo.txt' => 'content',
+        ], checksum: str_repeat('0', 64));
+
+        $this->actingAs($administrator)->getJson(route('super-admin.backups.inspect', $backup))
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('backup');
+        $this->postJson(route('super-admin.backups.restore', $backup), [
+            'confirmation' => 'RESTORE '.$backup->identifier,
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('backup');
+
+        $corrupt = $this->storeInvalidArchive();
+        $this->getJson(route('super-admin.backups.inspect', $corrupt))
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('backup');
+
+        $invalidManifest = $this->storeArchive('storage', [
+            'storage/app/private/businesses/logo.txt' => 'content',
+        ], manifestOverrides: ['format' => 999]);
+        $this->getJson(route('super-admin.backups.inspect', $invalidManifest))
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('backup');
+    }
+
+    public function test_storage_restore_rejects_archive_path_traversal(): void
+    {
+        Storage::fake('backup_local');
+        config(['backups.storage_roots' => [
+            'storage/app/private/businesses' => 'framework/testing/restore-traversal',
+        ]]);
+        $administrator = User::factory()->superAdmin()->create();
+        $backup = $this->storeArchive('storage', [
+            'storage/app/private/businesses/../../escaped.txt' => 'not written',
+        ]);
+
+        $this->actingAs($administrator)->getJson(route('super-admin.backups.inspect', $backup))
+            ->assertUnprocessable();
+        $this->assertFileDoesNotExist(storage_path('framework/testing/escaped.txt'));
+    }
+
+    public function test_restoration_requires_write_permission_and_typed_confirmation(): void
+    {
+        Storage::fake('backup_local');
+        $backup = $this->storeArchive('storage', [
+            'storage/app/private/businesses/logo.txt' => 'content',
+        ]);
+        $reader = User::factory()->administrator()->create();
+        $reader->dashboardModulePermissions()->create([
+            'module' => 'system_backups',
+            'can_read' => true,
+            'can_write' => false,
+        ]);
+
+        $this->actingAs($reader)->postJson(route('super-admin.backups.restore', $backup), [
+            'confirmation' => 'RESTORE '.$backup->identifier,
+        ])->assertForbidden();
+
+        $administrator = User::factory()->superAdmin()->create();
+        $this->actingAs($administrator)->postJson(route('super-admin.backups.restore', $backup), [
+            'confirmation' => 'restore '.$backup->identifier,
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('confirmation');
+    }
+
+    public function test_interrupted_restoration_is_recorded_in_the_audit_log(): void
+    {
+        Storage::fake('backup_local');
+        $administrator = User::factory()->superAdmin()->create();
+        $backup = $this->storeArchive('storage', [
+            'storage/app/private/businesses/logo.txt' => 'content',
+        ]);
+        $restorer = Mockery::mock(BackupRestorer::class);
+        $restorer->shouldReceive('inspect')->once()->andReturn([
+            'valid' => true,
+            'type' => 'storage',
+            'file_count' => 1,
+            'database_driver' => null,
+            'encrypted' => false,
+        ]);
+        $restorer->shouldReceive('restore')->once()->andThrow(new BackupException('The restore was interrupted.'));
+        $this->app->instance(BackupRestorer::class, $restorer);
+
+        $this->actingAs($administrator)->postJson(route('super-admin.backups.restore', $backup), [
+            'confirmation' => 'RESTORE '.$backup->identifier,
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('restore');
+
+        $this->assertDatabaseHas('audit_logs', ['action' => 'backup.restoration.started']);
+        $this->assertDatabaseHas('audit_logs', ['action' => 'backup.restoration.failed']);
+    }
+
+    public function test_cleanup_marks_a_durably_interrupted_storage_restore_for_manual_recovery(): void
+    {
+        Storage::fake('backup_local');
+        $actor = User::factory()->superAdmin()->create();
+        $backup = $this->storeArchive('storage', [
+            'storage/app/private/businesses/logo.txt' => 'content',
+        ]);
+        $workspace = storage_path('app/private/backups/.working/restore-crash-'.str()->uuid());
+        File::ensureDirectoryExists($workspace);
+        file_put_contents($workspace.DIRECTORY_SEPARATOR.'restore-state.json', json_encode([
+            'version' => 1,
+            'status' => 'started',
+            'actor_id' => $actor->id,
+            'target' => ['identifier' => $backup->identifier, 'type' => 'storage'],
+            'safety_backup' => null,
+        ], JSON_THROW_ON_ERROR));
+        touch($workspace, now()->subHours(2)->getTimestamp());
+
+        $result = app(BackupService::class)->cleanup();
+
+        $this->assertSame(1, $result['interrupted']);
+        $this->assertDatabaseHas('audit_logs', ['action' => 'backup.restoration.interrupted']);
+        $state = json_decode(file_get_contents($workspace.DIRECTORY_SEPARATOR.'restore-state.json'), true);
+        $this->assertSame('interrupted', $state['status']);
+        File::deleteDirectory($workspace);
+    }
+
+    public function test_cleanup_uses_the_safety_archive_to_recover_an_interrupted_database_restore(): void
+    {
+        Storage::fake('backup_local');
+        $actor = User::factory()->superAdmin()->create();
+        $driver = app(DatabaseDumpExporter::class)->capability()['driver'];
+        $safetyBackup = $this->storeArchive(
+            'database',
+            [$driver === 'sqlite' ? 'database.sqlite' : 'database.sql' => 'safety database'],
+            databaseDriver: $driver,
+        );
+        $workspace = storage_path('app/private/backups/.working/restore-crash-'.str()->uuid());
+        File::ensureDirectoryExists($workspace);
+        $safetyDetails = [
+            'identifier' => $safetyBackup->identifier,
+            'type' => $safetyBackup->type,
+            'status' => $safetyBackup->status,
+            'disk' => $safetyBackup->disk,
+            'file_path' => $safetyBackup->file_path,
+            'size_bytes' => $safetyBackup->size_bytes,
+            'checksum' => $safetyBackup->checksum,
+            'encrypted' => false,
+            'created_by' => $actor->id,
+            'details' => ['destination' => 'local'],
+            'started_at' => now()->subHours(2)->toIso8601String(),
+            'completed_at' => now()->subHours(2)->toIso8601String(),
+        ];
+        file_put_contents($workspace.DIRECTORY_SEPARATOR.'restore-state.json', json_encode([
+            'version' => 1,
+            'status' => 'started',
+            'actor_id' => $actor->id,
+            'target' => ['identifier' => (string) str()->uuid(), 'type' => 'database'],
+            'safety_backup' => $safetyDetails,
+        ], JSON_THROW_ON_ERROR));
+        touch($workspace, now()->subHours(2)->getTimestamp());
+        $restorer = Mockery::mock(BackupRestorer::class);
+        $restorer->shouldReceive('restore')->once()->andReturn([
+            'type' => 'database',
+            'restored_files' => 1,
+            'database_driver' => $driver,
+        ]);
+        $this->app->instance(BackupRestorer::class, $restorer);
+
+        $result = app(BackupService::class)->cleanup();
+
+        $this->assertSame(1, $result['interrupted']);
+        $this->assertDatabaseHas('backup_runs', [
+            'identifier' => $safetyBackup->identifier,
+            'status' => 'succeeded',
+        ]);
+        $this->assertDatabaseHas('audit_logs', ['action' => 'backup.restoration.recovered']);
+        $this->assertDirectoryDoesNotExist($workspace);
+    }
+
+    public function test_cleanup_restores_the_safety_archive_after_a_durable_database_restore_interruption(): void
+    {
+        Storage::fake('backup_local');
+        $actor = User::factory()->superAdmin()->create();
+        $driver = app(DatabaseDumpExporter::class)->capability()['driver'];
+        $safetyBackup = $this->storeArchive(
+            'database',
+            [$driver === 'sqlite' ? 'database.sqlite' : 'database.sql' => 'safety database'],
+            databaseDriver: $driver,
+        );
+        $workspace = storage_path('app/private/backups/.working/restore-crash-'.str()->uuid());
+        File::ensureDirectoryExists($workspace);
+        $safetyDetails = [
+            'identifier' => $safetyBackup->identifier,
+            'type' => $safetyBackup->type,
+            'status' => $safetyBackup->status,
+            'disk' => $safetyBackup->disk,
+            'file_path' => $safetyBackup->file_path,
+            'size_bytes' => $safetyBackup->size_bytes,
+            'checksum' => $safetyBackup->checksum,
+            'encrypted' => $safetyBackup->encrypted,
+            'created_by' => $actor->id,
+            'details' => ['destination' => 'local'],
+            'started_at' => now()->subHours(2)->toIso8601String(),
+            'completed_at' => now()->subHours(2)->toIso8601String(),
+        ];
+        file_put_contents($workspace.DIRECTORY_SEPARATOR.'restore-state.json', json_encode([
+            'version' => 1,
+            'status' => 'started',
+            'actor_id' => $actor->id,
+            'target' => ['identifier' => (string) str()->uuid(), 'type' => 'database'],
+            'safety_backup' => $safetyDetails,
+        ], JSON_THROW_ON_ERROR));
+        touch($workspace, now()->subHours(2)->getTimestamp());
+        $restorer = Mockery::mock(BackupRestorer::class);
+        $restorer->shouldReceive('restore')->once()->andReturn([
+            'type' => 'database',
+            'restored_files' => 1,
+            'database_driver' => $driver,
+        ]);
+        $this->app->instance(BackupRestorer::class, $restorer);
+
+        $result = app(BackupService::class)->cleanup();
+
+        $this->assertSame(1, $result['interrupted']);
+        $this->assertDatabaseHas('backup_runs', [
+            'identifier' => $safetyBackup->identifier,
+            'status' => 'succeeded',
+        ]);
+        $this->assertDatabaseHas('audit_logs', ['action' => 'backup.restoration.recovered']);
+        $this->assertDirectoryDoesNotExist($workspace);
+    }
+
+    public function test_restore_refuses_to_overlap_an_active_backup_operation(): void
+    {
+        Storage::fake('backup_local');
+        $administrator = User::factory()->superAdmin()->create();
+        $backup = $this->storeArchive('storage', [
+            'storage/app/private/businesses/logo.txt' => 'content',
+        ]);
+        $lock = Cache::store('file')->lock('backup-management:execution', 60);
+        $this->assertTrue($lock->get());
+
+        try {
+            $this->actingAs($administrator)->postJson(route('super-admin.backups.restore', $backup), [
+                'confirmation' => 'RESTORE '.$backup->identifier,
+            ])->assertUnprocessable()
+                ->assertJsonValidationErrors('restore');
+        } finally {
+            $lock->release();
+        }
+    }
+
+    public function test_dashboard_reports_hosting_capabilities_for_backup_operations(): void
+    {
+        $administrator = User::factory()->superAdmin()->create();
+
+        $response = $this->actingAs($administrator)->getJson(route('super-admin.backups.index'))->assertOk();
+        $response->assertJsonStructure([
+            'capabilities' => [
+                'php_cli' => ['available', 'binary', 'message'],
+                'workspace' => ['available', 'path', 'message'],
+                'restoration' => ['database_available', 'storage_available'],
+                'runtime' => ['max_execution_time', 'memory_limit', 'temporary_disk_free_bytes'],
+            ],
+            'overview' => ['missed_scheduled_backup', 'last_intended_scheduled_backup'],
+            'restoration_history',
+        ]);
+        $this->assertIsBool($response->json('capabilities.zip'));
+        $this->assertIsString($response->json('capabilities.database.driver'));
     }
 
     public function test_encryption_cannot_be_enabled_without_a_private_key(): void
@@ -349,6 +808,78 @@ class BackupManagementTest extends TestCase
             return $path;
         });
         $this->app->instance(BackupArchiveBuilder::class, $builder);
+    }
+
+    /**
+     * @param  array<string, string>  $entries
+     */
+    private function storeArchive(
+        string $type,
+        array $entries,
+        ?string $checksum = null,
+        ?string $databaseDriver = null,
+        array $manifestOverrides = [],
+    ): BackupRun {
+        $identifier = (string) str()->uuid();
+        $workspace = storage_path('framework/testing/backup-fixtures');
+        File::ensureDirectoryExists($workspace);
+        $archivePath = $workspace.DIRECTORY_SEPARATOR.$identifier.'.zip';
+        $zip = new ZipArchive;
+        $this->assertSame(true, $zip->open($archivePath, ZipArchive::CREATE | ZipArchive::OVERWRITE));
+        foreach ($entries as $entryName => $contents) {
+            $this->assertTrue($zip->addFromString($entryName, $contents));
+        }
+        $manifest = [
+            'format' => 1,
+            'identifier' => $identifier,
+            'type' => $type,
+            'created_at' => now()->toIso8601String(),
+            'laravel_version' => app()->version(),
+            'database_driver' => $databaseDriver,
+            'contents' => array_keys($entries),
+            'encrypted' => false,
+        ];
+        $manifest = array_replace($manifest, $manifestOverrides);
+        $this->assertTrue($zip->addFromString('manifest.json', json_encode($manifest, JSON_THROW_ON_ERROR)));
+        $this->assertTrue($zip->close());
+        $archive = file_get_contents($archivePath);
+        @unlink($archivePath);
+        $this->assertIsString($archive);
+        $path = $identifier.'.zip';
+        Storage::disk('backup_local')->put($path, $archive);
+
+        return BackupRun::query()->create([
+            'identifier' => $identifier,
+            'type' => $type,
+            'status' => 'succeeded',
+            'disk' => 'backup_local',
+            'file_path' => $path,
+            'size_bytes' => strlen($archive),
+            'checksum' => $checksum ?? hash('sha256', $archive),
+            'encrypted' => false,
+            'started_at' => now(),
+            'completed_at' => now(),
+        ]);
+    }
+
+    private function storeInvalidArchive(): BackupRun
+    {
+        $identifier = (string) str()->uuid();
+        $path = $identifier.'.zip';
+        $contents = 'not a zip archive';
+        Storage::disk('backup_local')->put($path, $contents);
+
+        return BackupRun::query()->create([
+            'identifier' => $identifier,
+            'type' => 'storage',
+            'status' => 'succeeded',
+            'disk' => 'backup_local',
+            'file_path' => $path,
+            'size_bytes' => strlen($contents),
+            'checksum' => hash('sha256', $contents),
+            'started_at' => now(),
+            'completed_at' => now(),
+        ]);
     }
 
     /**

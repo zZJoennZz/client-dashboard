@@ -3,6 +3,7 @@
 namespace App\Services\Backups;
 
 use Illuminate\Database\Connection;
+use Illuminate\Support\Facades\DB;
 use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Process\Process;
 
@@ -42,38 +43,205 @@ class DatabaseDumpExporter
     }
 
     /**
-     * @return array{available: bool, driver: string, utility: ?string}
+     * @return array{available: bool, driver: string, utility: ?string, restore_available: bool, restore_utility: ?string}
      */
     public function capability(): array
     {
         $connectionName = config('backups.database_connection') ?: config('database.default');
-        $driver = app('db')->connection($connectionName)->getDriverName();
-        $binary = match ($driver) {
+        $connection = app('db')->connection($connectionName);
+        $driver = $connection->getDriverName();
+        $exportBinary = match ($driver) {
             'mysql', 'mariadb' => config('backups.mysql_dump_binary'),
             'pgsql' => config('backups.postgres_dump_binary'),
             'sqlite' => null,
             default => null,
         };
+        $restoreBinary = match ($driver) {
+            'mysql', 'mariadb' => config('backups.mysql_client_binary'),
+            'pgsql' => config('backups.postgres_client_binary'),
+            'sqlite' => null,
+            default => null,
+        };
 
         if ($driver === 'sqlite') {
+            $databasePath = $connection->getDatabaseName();
+            $available = class_exists(\SQLite3::class)
+                && in_array('sqlite', \PDO::getAvailableDrivers(), true)
+                && $databasePath !== ':memory:'
+                && is_file($databasePath);
+            $restoreAvailable = $available && is_writable(dirname($databasePath));
+
             return [
-                'available' => class_exists(\SQLite3::class),
+                'available' => $available,
                 'driver' => $driver,
                 'utility' => 'PHP SQLite3',
+                'restore_available' => $restoreAvailable,
+                'restore_utility' => 'PHP SQLite3',
             ];
         }
 
-        if (! is_string($binary) || $binary === '') {
-            return ['available' => false, 'driver' => $driver, 'utility' => null];
-        }
-
-        $resolvedBinary = (new ExecutableFinder)->find($binary);
+        $finder = new ExecutableFinder;
+        $resolvedExportBinary = is_string($exportBinary) && $exportBinary !== ''
+            ? $finder->find($exportBinary)
+            : null;
+        $resolvedRestoreBinary = is_string($restoreBinary) && $restoreBinary !== ''
+            ? $finder->find($restoreBinary)
+            : null;
 
         return [
-            'available' => $resolvedBinary !== null && function_exists('proc_open'),
+            'available' => $resolvedExportBinary !== null && function_exists('proc_open'),
             'driver' => $driver,
-            'utility' => $resolvedBinary === null ? null : basename($resolvedBinary),
+            'utility' => $resolvedExportBinary === null ? null : basename($resolvedExportBinary),
+            'restore_available' => $resolvedRestoreBinary !== null && function_exists('proc_open'),
+            'restore_utility' => $resolvedRestoreBinary === null ? null : basename($resolvedRestoreBinary),
         ];
+    }
+
+    public function restore(string $source, string $driver): void
+    {
+        $connectionName = config('backups.database_connection') ?: config('database.default');
+        $connection = app('db')->connection($connectionName);
+        if ($connection->getDriverName() !== $driver
+            && ! in_array([$connection->getDriverName(), $driver], [['mysql', 'mariadb'], ['mariadb', 'mysql']], true)) {
+            throw new BackupException('The backup database driver is not compatible with the configured database.');
+        }
+
+        if (in_array($driver, ['mysql', 'mariadb'], true)) {
+            $this->restoreMysql($source, $connectionName, $connection);
+
+            return;
+        }
+
+        if ($driver === 'pgsql') {
+            $this->restorePostgres($source, $connectionName, $connection);
+
+            return;
+        }
+
+        if ($driver === 'sqlite') {
+            $this->restoreSqlite($source, $connectionName, $connection);
+
+            return;
+        }
+
+        throw new BackupException('Restoration is not supported for the configured database driver.');
+    }
+
+    private function restoreMysql(string $source, string $connectionName, Connection $connection): void
+    {
+        $database = config("database.connections.{$connectionName}");
+        $binary = $this->requireBinary(config('backups.mysql_client_binary'));
+        $optionFile = dirname($source).DIRECTORY_SEPARATOR.'.mysql-restore-'.bin2hex(random_bytes(8)).'.cnf';
+        $clientOptions = ['[client]'];
+
+        foreach (['host', 'port', 'user', 'password', 'socket', 'default-character-set'] as $key) {
+            $configKey = match ($key) {
+                'user' => 'username',
+                'socket' => 'unix_socket',
+                'default-character-set' => null,
+                default => $key,
+            };
+            $value = $key === 'default-character-set' ? 'utf8mb4' : ($database[$configKey] ?? null);
+            if ($value !== null && $value !== '') {
+                $clientOptions[] = $key.'="'.$this->escapeMysqlOption((string) $value).'"';
+            }
+        }
+        if (file_put_contents($optionFile, implode(PHP_EOL, $clientOptions).PHP_EOL, LOCK_EX) === false
+            || ! @chmod($optionFile, 0600)) {
+            @unlink($optionFile);
+            throw new BackupException('Could not create a protected database client configuration file.');
+        }
+
+        try {
+            $input = fopen($source, 'rb');
+            if ($input === false) {
+                throw new BackupException('The staged database backup could not be opened for restoration.');
+            }
+            $process = new Process([
+                $binary,
+                '--defaults-extra-file='.$optionFile,
+                '--binary-mode=1',
+                (string) ($database['database'] ?? $connection->getDatabaseName()),
+            ]);
+            $process->setTimeout(3600);
+            try {
+                $process->setInput($input);
+                $process->run();
+            } finally {
+                fclose($input);
+            }
+            if (! $process->isSuccessful()) {
+                $errorOutput = trim($process->getErrorOutput() ?: $process->getOutput());
+                throw new BackupException(sprintf(
+                    'The MariaDB/MySQL restore utility failed (exit code: %s)%s.',
+                    $process->getExitCode() ?? 'unknown',
+                    $errorOutput !== '' ? ': '.$errorOutput : '',
+                ));
+            }
+        } finally {
+            if (is_file($optionFile) && ! @unlink($optionFile)) {
+                throw new BackupException('The protected database client configuration file could not be removed.');
+            }
+        }
+    }
+
+    private function restorePostgres(string $source, string $connectionName, Connection $connection): void
+    {
+        $database = config("database.connections.{$connectionName}");
+        $binary = $this->requireBinary(config('backups.postgres_client_binary'));
+        $arguments = [$binary, '--no-password', '--set=ON_ERROR_STOP=1', '--single-transaction'];
+        foreach (['host' => '--host', 'port' => '--port', 'username' => '--username'] as $key => $option) {
+            if (! empty($database[$key])) {
+                $arguments[] = $option.'='.$database[$key];
+            }
+        }
+        $arguments[] = '--dbname='.(string) ($database['database'] ?? $connection->getDatabaseName());
+        $arguments[] = '--file='.$source;
+
+        $process = new Process($arguments, null, [
+            'PGPASSWORD' => (string) ($database['password'] ?? ''),
+        ]);
+        $process->setTimeout(3600);
+        $process->run();
+        if (! $process->isSuccessful()) {
+            $errorOutput = trim($process->getErrorOutput() ?: $process->getOutput());
+            throw new BackupException(sprintf(
+                'The PostgreSQL restore utility failed (exit code: %s)%s.',
+                $process->getExitCode() ?? 'unknown',
+                $errorOutput !== '' ? ': '.$errorOutput : '',
+            ));
+        }
+    }
+
+    private function restoreSqlite(string $source, string $connectionName, Connection $connection): void
+    {
+        if (! class_exists(\SQLite3::class)) {
+            throw new BackupException('The PHP SQLite3 extension is required for SQLite restoration.');
+        }
+
+        $destination = $connection->getDatabaseName();
+        if ($destination === ':memory:' || ! is_file($source) || ! is_file($destination)) {
+            throw new BackupException('SQLite restoration requires valid file-backed source and destination databases.');
+        }
+
+        $sourceDatabase = new \SQLite3($source, SQLITE3_OPEN_READONLY);
+        try {
+            $integrity = $sourceDatabase->querySingle('PRAGMA integrity_check');
+            if ($integrity !== 'ok') {
+                throw new BackupException('The SQLite backup failed its database integrity check.');
+            }
+            DB::purge($connectionName);
+            $targetDatabase = new \SQLite3($destination);
+            try {
+                if (! $sourceDatabase->backup($targetDatabase)) {
+                    throw new BackupException('The SQLite backup could not be restored to the configured database.');
+                }
+            } finally {
+                $targetDatabase->close();
+            }
+        } finally {
+            $sourceDatabase->close();
+        }
     }
 
     private function exportMysql(Connection $connection, string $destination): void
@@ -146,7 +314,16 @@ class DatabaseDumpExporter
         $connectionName = config('backups.database_connection') ?: config('database.default');
         $database = config("database.connections.{$connectionName}");
         $binary = $this->requireBinary(config('backups.postgres_dump_binary'));
-        $arguments = [$binary, '--no-password', '--format=plain', '--no-owner', '--no-acl', '--file='.$destination];
+        $arguments = [
+            $binary,
+            '--no-password',
+            '--format=plain',
+            '--no-owner',
+            '--no-acl',
+            '--clean',
+            '--if-exists',
+            '--file='.$destination,
+        ];
 
         foreach (['host' => '--host', 'port' => '--port', 'username' => '--username'] as $key => $option) {
             if (! empty($database[$key])) {

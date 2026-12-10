@@ -371,19 +371,21 @@ php artisan db:seed --class=RoleSeeder
 
 System Administrators with the `backups` module permission can configure automated backups, run manual database/storage backups, inspect history, download archives, and delete archives from **System Administration → Backup management**. Administrators can turn automation off without affecting manual runs; turning the backup system or an individual backup type off disables those manual operations.
 
-Backup settings and execution history are stored in the database. Archives are private, never served through public URLs, and may be encrypted with AES-256 ZIP entry encryption. Database archives use the configured Laravel database connection: MariaDB/MySQL uses `mysqldump --single-transaction`, PostgreSQL uses `pg_dump`, and file-backed SQLite uses the PHP SQLite3 backup API. Other drivers are reported as unsupported rather than producing a misleading backup. The archive is verified before it is stored. Backup payloads include private `businesses/`, `admin/`, and `member/` uploads and the persistent public `branding/` and `img/` assets; caches, sessions, logs, temporary files, and generated files are excluded.
+Backup settings and execution history are stored in the database. Archives are private, never served through public URLs, and may be encrypted with AES-256 ZIP entry encryption. Database archives use the configured Laravel database connection: MariaDB/MySQL uses `mysqldump --single-transaction`, PostgreSQL uses `pg_dump`, and file-backed SQLite uses the PHP SQLite3 backup API. Other drivers are reported as unsupported rather than producing a misleading backup. The archive is verified before it is stored.
+
+Storage archives include the private `businesses/`, `admin/`, and `member/` upload roots and all persistent files under the public storage disk. Archive roots are defined in `config/backups.php` as archive-path to storage-relative-path mappings. Add new persistent upload locations there; do not archive the whole application directory. Directory structure is preserved; symbolic links, duplicate files, caches, sessions, logs, and temporary files are skipped.
 
 #### PHP and hosting capabilities
 
 The cPanel account needs PHP CLI matching the web PHP version, the PDO extension for the configured database, `proc_open`, the PHP `zip` and `openssl` extensions, and the database-specific support below:
 
-| Configured database | Required export capability |
-|---|---|
-| MariaDB / MySQL | `proc_open` enabled and a compatible `mysqldump` or `mariadb-dump` executable available to the PHP account |
-| PostgreSQL | `proc_open` enabled and `pg_dump` available to the PHP account |
-| SQLite | `pdo_sqlite` and `sqlite3` PHP extensions and a file-backed database (`proc_open` is not used) |
+| Configured database | Backup capability | Restore capability |
+|---|---|---|
+| MariaDB / MySQL | `proc_open` and `mysqldump` (or compatible `mariadb-dump`) | `proc_open` and `mysql` (or compatible MariaDB client) |
+| PostgreSQL | `proc_open` and `pg_dump` | `proc_open` and `psql` |
+| SQLite | `pdo_sqlite`, `sqlite3`, and a file-backed database | `pdo_sqlite`, `sqlite3`, a file-backed database, and a writable database directory |
 
-AES-256 archive encryption additionally requires the PHP Zip extension to support AES-256 and a private `BACKUP_ENCRYPTION_KEY` of at least 32 characters. S3-compatible backup storage requires the Composer `league/flysystem-aws-s3-v3` adapter and outbound network access from PHP. The admin dashboard reports local/remote destination health and the detected database export capability. Missing export executables, required extensions, or storage services prevent the corresponding operation from being marked successful. Notification transport problems are reported separately and logged; they do not change the status of an otherwise completed backup.
+All archive operations require PHP `ZipArchive`; encrypted archives additionally require AES-256 support and a private `BACKUP_ENCRYPTION_KEY` of at least 32 characters. S3-compatible backup storage requires the Composer `league/flysystem-aws-s3-v3` adapter and outbound network access from PHP. The administrator dashboard reports the detected PHP CLI, process execution, database export/import utilities, ZIP/SQLite extensions, workspace permissions, disk space, and PHP runtime limits. Missing requirements disable the corresponding UI actions. The PHP CLI that runs cPanel cron must match the web application's PHP version; the dashboard probe of the web PHP binary does not verify the cron configuration itself.
 
 Check the PHP binary selected in cPanel (not only the web PHP version) before enabling backups:
 
@@ -392,7 +394,9 @@ Check the PHP binary selected in cPanel (not only the web PHP version) before en
 /usr/local/bin/php -m
 /usr/local/bin/php -r "var_export([PDO::getAvailableDrivers(), function_exists('proc_open'), class_exists('ZipArchive'), extension_loaded('openssl'), class_exists('SQLite3')]);"
 command -v mysqldump
+command -v mysql
 command -v pg_dump
+command -v psql
 ```
 
 #### cPanel scheduler
@@ -403,11 +407,11 @@ Add a cPanel Cron Job that invokes Laravel's scheduler once per minute. Replace 
 * * * * * cd /home/CPANEL_USER/path-to-laravel-app && /usr/local/bin/php artisan schedule:run >> /dev/null 2>&1
 ```
 
-After deploying the code, run `php artisan migrate --force`. Keep the Laravel application (including `.env`, `storage/`, and `vendor/`) outside `public_html` where possible, and point the document root at Laravel's `public/` directory. Run `php artisan schedule:list` over SSH to confirm `backups:run-scheduled` and `backups:cleanup` are registered. `schedule:run` checks the saved database schedule dynamically each minute; no redeployment or resident queue worker is required. Ensure the configured Laravel cache store supports atomic locks and is shared by the web and CLI processes (the database and file stores do on a single cPanel account).
+After deploying the code, run `php artisan migrate --force`. Keep the Laravel application (including `.env`, `storage/`, and `vendor/`) outside `public_html` where possible, and point the document root at Laravel's `public/` directory. Run `php artisan schedule:list` over SSH to confirm `backups:run-scheduled` and `backups:cleanup` are registered. The cPanel cron job must invoke Laravel's scheduler every minute as shown above. The app detects and claims overdue schedule slots on the next invocation, records intended and actual execution times, and prevents duplicate claims. Schedule frequency and intervals remain database-configured, not hard-coded in cron. Backup/restore exclusion uses a shared file-based atomic lock in Laravel's writable `storage/framework/cache/data`; verify that both web PHP and cron PHP can access it. The protected workspace under `storage/app/private/backups` must be writable and have enough free space for a staged archive plus a safety database backup. cPanel PHP execution and memory limits still apply; large database imports may exceed shared-host limits.
 
 #### Environment and remote destination setup
 
-The database driver is taken from the active Laravel connection. `BACKUP_DATABASE_CONNECTION` is optional and, when set, selects a named Laravel connection specifically for exports. Set `BACKUP_MYSQL_DUMP_BINARY` or `BACKUP_POSTGRES_DUMP_BINARY` only if the utility is installed outside the PHP CLI `PATH`.
+The database driver is taken from the active Laravel connection. `BACKUP_DATABASE_CONNECTION` is optional and, when set, selects a named Laravel connection specifically for backup and restoration. Set `BACKUP_MYSQL_DUMP_BINARY`, `BACKUP_POSTGRES_DUMP_BINARY`, `BACKUP_MYSQL_CLIENT_BINARY`, or `BACKUP_POSTGRES_CLIENT_BINARY` when the required executable is outside the PHP CLI `PATH`.
 
 To enable archive encryption, generate a unique key and set it in the server-side `.env`; do not commit or display it:
 
@@ -423,11 +427,13 @@ For S3-compatible off-site storage, set `BACKUP_S3_ACCESS_KEY`, `BACKUP_S3_SECRE
 
 The dashboard supports every 2–24 hours, daily, every 1–365 days, weekly, every 1–52 weeks, or monthly (the first day of the month), with a configurable execution time in the application timezone (currently UTC). Weekly schedules can select a weekday. Both retention duration and a minimum number of archives are honored; archives within the configured duration are not deleted, and the last valid archive of each type is protected.
 
-Use the dashboard's database, uploaded-file, or complete backup actions for an immediate authorized run. Verify that the result is marked **succeeded**, has a size and SHA-256 checksum, and is available at the selected destination. A scheduled run can also be checked safely without waiting for the configured time by running `php artisan backups:run-scheduled`; it runs only when a configured schedule is due. Run `php artisan backups:cleanup` to invoke retention cleanup. These commands do not bypass the stored schedule or generate a manual backup by themselves.
+Use the dashboard's database, uploaded-file, or complete backup actions for an immediate authorized run. Verify that the result is marked **succeeded**, has a size and SHA-256 checksum, and is available at the selected destination. A scheduled run can also be checked safely without waiting for the configured time by running `php artisan backups:run-scheduled`; it runs once if the saved schedule is due or overdue. Run `php artisan backups:cleanup` to invoke retention cleanup and recover stale interrupted restore workspaces. These commands do not bypass the stored schedule or generate a manual backup by themselves.
 
-#### Download and manual restoration
+#### Dashboard restoration and manual recovery
 
-Downloads are streamed through an authenticated System Administrator endpoint. Encrypted ZIP files require the `BACKUP_ENCRYPTION_KEY` used when the archive was created. Restore is deliberately not exposed as an in-dashboard operation: cPanel hosts vary in database CLI availability, connection limits, permissions, and maximum execution time, so the application cannot reliably guarantee a safe, atomic live restore. Before manual recovery, create and verify a fresh safety backup, place the application in maintenance mode, download the desired archive over the authenticated route, and verify its SHA-256 against the history record. Use a trusted archive utility that supports AES-256 ZIP encryption to extract it. For MariaDB/MySQL, review the SQL file and import it into the intended database with the host's supported database client and a protected client option file (select the target database in the client); for PostgreSQL, use `psql` to apply the exported plain SQL; for SQLite, replace the database file only after stopping application writes. Restore storage paths from the archive to the corresponding Laravel storage root, preserve ownership/permissions, run pending migrations only if appropriate, then take the application out of maintenance mode and verify the site. Never import an archive into a live database without explicit confirmation that overwriting current data is intended.
+Downloads are streamed through an authenticated System Administrator endpoint. Select **Verify & details** before restoring; the application checks the stored SHA-256, ZIP integrity, manifest, archive paths, encryption key, and current database driver. The restore action is only shown when the corresponding hosting capability is detected. Restoring a database first creates and verifies a safety database backup, then requires an explicit typed confirmation (`RESTORE <backup identifier>`). Database import utilities may not provide atomic restore on shared hosting. Pause incoming application writes using a host-level maintenance page or traffic control while keeping the administrator API reachable. If an import fails or its process is interrupted, the service attempts to roll back from its safety archive; the next `backups:cleanup` invocation also recovers stale database restore workspaces. Interrupted storage restoration is recorded in the existing audit log and needs administrator review.
+
+Encrypted ZIP files require the `BACKUP_ENCRYPTION_KEY` used when the archive was created. If database restore capability is unavailable, the archive remains downloadable through the authenticated route and can be restored manually. Create and verify a fresh safety backup, pause application writes, download the archive, and verify its SHA-256 against history before opening it with a trusted archive utility that supports AES-256 ZIP encryption. For MariaDB/MySQL, review the SQL file and import it into the intended database with the host's supported client and a protected client option file. For PostgreSQL, use `psql` to apply the exported plain SQL to the configured database. For SQLite, replace the database file only after stopping application writes. Restore storage paths from the archive to the corresponding configured storage roots, preserve ownership and permissions, run migrations only if appropriate, resume traffic, and verify the site. Never import an archive into a live database without explicit confirmation that overwriting current data is intended. Very large imports, missing client utilities, unavailable process execution, insufficient disk space, or host timeouts require this manual procedure and are not represented as working dashboard restores.
 
 #### Notifications and troubleshooting
 
