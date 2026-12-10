@@ -6,6 +6,7 @@ import AccountEditor from './AccountEditor';
 import AccessRoleManager from './AccessRoleManager';
 import SearchableBusinessSelect from '../components/SearchableBusinessSelect';
 import AddonProducts from './AddonProducts';
+import BackupManagement from './BackupManagement';
 
 const navigation = [
     ['overview', 'Overview'],
@@ -22,9 +23,10 @@ const navigation = [
     ['engagement', 'Member engagement'],
     // ['communications', 'Member communications'],
     ['audit', 'Audit logs'],
+    ['backups', 'Backup management'],
     ['settings', 'Platform settings'],
 ];
-const availableSections = new Set(['overview', 'businesses', 'accounts', 'memberships', 'content', 'reports', 'events', 'marketing', 'orders', 'billing', 'analytics', 'engagement', 'communications', 'audit', 'settings']);
+const availableSections = new Set(['overview', 'businesses', 'accounts', 'memberships', 'content', 'reports', 'events', 'marketing', 'orders', 'billing', 'analytics', 'engagement', 'communications', 'audit', 'backups', 'settings']);
 
 function sectionFromPath(pathname) {
     const segment = pathname.replace(/^\/system\/?/, '').split('/')[0];
@@ -69,7 +71,7 @@ async function requestJson(url, options = {}) {
 }
 
 export default function App({
-    overviewUrl, engagementUrl, settingsUrl, settingsUpdateUrl, membershipPlansUrl, businessesUrl, accountsUrl, workspaceUrl, loginUrl,
+    overviewUrl, backupsUrl, backupSettingsUrl, backupRunUrl, engagementUrl, settingsUrl, settingsUpdateUrl, membershipPlansUrl, businessesUrl, accountsUrl, workspaceUrl, loginUrl,
     membershipsUrl, resourcesUrl, reportsUrl, eventsUrl, marketingUrl, accessRolesUrl,
     servicesUrl, ordersUrl, addonProductsUrl, addonQuotesUrl, announcementsUrl, exportUrl,
     moduleAccess, roleLabel, canManageSystemRoles,
@@ -142,6 +144,13 @@ export default function App({
                 <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 sm:py-8 lg:px-10">
                     {section === 'overview' && <Overview url={overviewUrl} requestJson={requestJson} />}
                     {section === 'engagement' && <Engagement url={engagementUrl} requestJson={requestJson} />}
+                    {section === 'backups' && <BackupManagement
+                        url={backupsUrl}
+                        settingsUrl={backupSettingsUrl}
+                        runUrl={backupRunUrl}
+                        requestJson={requestJson}
+                        canWrite={moduleAccess?.backups?.write === true}
+                    />}
                     {section === 'settings' && <PlatformSettings url={settingsUrl} updateUrl={settingsUpdateUrl} membershipPlansUrl={membershipPlansUrl} requestJson={requestJson} />}
                     {section === 'businesses' && <Businesses url={businessesUrl} requestJson={requestJson} />}
                     {section === 'accounts' && <Accounts

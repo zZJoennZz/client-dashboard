@@ -5,8 +5,8 @@ use App\Http\Controllers\BusinessMediaController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\MemberAccountController;
 use App\Http\Controllers\MemberActivityController;
-use App\Http\Controllers\MemberBillingController;
 use App\Http\Controllers\MemberAddonController;
+use App\Http\Controllers\MemberBillingController;
 use App\Http\Controllers\MemberBusinessProfileController;
 use App\Http\Controllers\MemberCommunicationPreferenceController;
 use App\Http\Controllers\MemberEventController;
@@ -16,8 +16,9 @@ use App\Http\Controllers\MemberReportController;
 use App\Http\Controllers\MemberResourceController;
 use App\Http\Controllers\PublicPageController;
 use App\Http\Controllers\StripeWebhookController;
-use App\Http\Controllers\SuperAdminBusinessController;
 use App\Http\Controllers\SuperAdminAddonController;
+use App\Http\Controllers\SuperAdminBackupController;
+use App\Http\Controllers\SuperAdminBusinessController;
 use App\Http\Controllers\SuperAdminCommunicationController;
 use App\Http\Controllers\SuperAdminContentController;
 use App\Http\Controllers\SuperAdminController;
@@ -117,6 +118,11 @@ Route::middleware(['auth', 'can:system-admin', 'system.module'])
     ->name('super-admin.')
     ->group(function (): void {
         Route::get('/api/overview', [SuperAdminController::class, 'overview'])->name('overview');
+        Route::get('/api/backups', [SuperAdminBackupController::class, 'index'])->name('backups.index');
+        Route::put('/api/backups/settings', [SuperAdminBackupController::class, 'updateSettings'])->name('backups.settings.update');
+        Route::post('/api/backups/run', [SuperAdminBackupController::class, 'run'])->name('backups.run');
+        Route::get('/api/backups/{backupRun}/download', [SuperAdminBackupController::class, 'download'])->name('backups.download');
+        Route::delete('/api/backups/{backupRun}', [SuperAdminBackupController::class, 'destroy'])->name('backups.destroy');
         Route::get('/api/settings', [SuperAdminPlatformSettingsController::class, 'show'])->name('settings.show');
         Route::put('/api/settings/membership-pricing', [SuperAdminPlatformSettingsController::class, 'updateMembershipPricing'])
             ->name('settings.membership-pricing.update');

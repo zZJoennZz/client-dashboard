@@ -21,13 +21,23 @@ const moduleLabels = {
     audit: 'Audit logs',
     settings: 'Settings',
     users: 'Members',
+    backups: 'Backup management',
 };
 
 function defaultPermissions(modules) {
     return Object.fromEntries(modules.map((module) => [
         module,
-        { read: module !== 'users', write: module !== 'users' },
+        { read: !['users', 'backups'].includes(module), write: !['users', 'backups'].includes(module) },
     ]));
+}
+
+function permissionsForRole(role) {
+    const permissions = { ...role.permissions };
+    if (role.applies_to === 'administrator' && !Object.prototype.hasOwnProperty.call(permissions, 'backups')) {
+        permissions.backups = { read: false, write: false };
+    }
+
+    return permissions;
 }
 
 export default function AccessRoleManager({
@@ -44,7 +54,7 @@ export default function AccessRoleManager({
         if (!editingRole) return;
         setName(editingRole.name);
         setAppliesTo(editingRole.applies_to);
-        setPermissions(editingRole.permissions);
+        setPermissions(permissionsForRole(editingRole));
     }, [editingRole]);
 
     const availableModules = appliesTo === 'administrator' ? modules : memberModules;

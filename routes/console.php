@@ -9,3 +9,5 @@ Artisan::command('inspire', function () {
 })->purpose('Display an inspiring quote');
 
 Schedule::command('addons:expire-quotes')->hourly();
+Schedule::command('backups:run-scheduled')->everyMinute()->withoutOverlapping();
+Schedule::command('backups:cleanup')->daily()->withoutOverlapping();

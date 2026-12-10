@@ -36,6 +36,7 @@ class User extends Authenticatable
         'engagement',
         'communications',
         'audit',
+        'backups',
         'settings',
     ];
 
@@ -210,7 +211,7 @@ class User extends Authenticatable
             ->first();
 
         if ($permission === null) {
-            return true;
+            return $module !== 'backups';
         }
 
         return (bool) $permission->{'can_'.$ability}
@@ -223,7 +224,10 @@ class User extends Authenticatable
     public function systemAdminModuleAccess(): array
     {
         $access = array_fill_keys(self::SYSTEM_ADMIN_MODULES, ['read' => true, 'write' => true]);
+        $access['backups'] = ['read' => false, 'write' => false];
         if ($this->isSuperAdmin()) {
+            $access['backups'] = ['read' => true, 'write' => true];
+
             return $access;
         }
         if (! $this->isAdministrator()) {

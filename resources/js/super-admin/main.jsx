@@ -9,6 +9,9 @@ if (root) {
         <React.StrictMode>
             <App
                 overviewUrl={root.dataset.overviewUrl}
+                backupsUrl={root.dataset.backupsUrl}
+                backupSettingsUrl={root.dataset.backupSettingsUrl}
+                backupRunUrl={root.dataset.backupRunUrl}
                 settingsUrl={root.dataset.settingsUrl}
                 settingsUpdateUrl={root.dataset.settingsUpdateUrl}
                 membershipPlansUrl={root.dataset.membershipPlansUrl}

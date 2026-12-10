@@ -2,8 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Models\AccessRole;
 use App\Models\Business;
-use App\Models\Report;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
@@ -188,6 +188,10 @@ class DashboardModulePermissionsTest extends TestCase
             ])
             ->assertCreated()
             ->json('role');
+        $storedAdministratorRole = AccessRole::query()->findOrFail($administratorRole['id']);
+        $legacyPermissions = $storedAdministratorRole->permissions;
+        unset($legacyPermissions['backups']);
+        $storedAdministratorRole->update(['permissions' => $legacyPermissions]);
 
         $administratorData = $this->accountData(User::factory()->make(), [
             'first_name' => 'Preset',
@@ -205,6 +209,7 @@ class DashboardModulePermissionsTest extends TestCase
             ->assertJsonPath('account.access_role_name', 'Read-only operations')
             ->assertJsonPath('account.permissions.overview.read', true)
             ->assertJsonPath('account.permissions.overview.write', false)
+            ->assertJsonPath('account.permissions.backups.read', false)
             ->json('account');
 
         $memberRole = $this->postJson(route('super-admin.access-roles.store'), [

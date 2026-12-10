@@ -1206,6 +1206,11 @@ class SuperAdminController extends Controller
                 ]);
             }
             $data['permissions'] ??= $accessRole->permissions;
+            if ($data['role'] === 'administrator'
+                && is_array($data['permissions'])
+                && ! array_key_exists('backups', $data['permissions'])) {
+                $data['permissions']['backups'] = ['read' => false, 'write' => false];
+            }
         }
 
         if (isset($data['permissions'])) {

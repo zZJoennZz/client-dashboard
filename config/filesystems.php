@@ -60,6 +60,27 @@ return [
             'report' => false,
         ],
 
+        'backup_local' => [
+            'driver' => 'local',
+            'root' => storage_path('app/private/backups'),
+            'throw' => true,
+            'report' => true,
+        ],
+
+        'backup_s3' => [
+            'driver' => 's3',
+            'root' => 'backups',
+            'key' => config('backups.s3.key'),
+            'secret' => config('backups.s3.secret'),
+            'region' => config('backups.s3.region'),
+            'bucket' => config('backups.s3.bucket'),
+            'endpoint' => config('backups.s3.endpoint'),
+            'use_path_style_endpoint' => config('backups.s3.use_path_style_endpoint'),
+            'visibility' => 'private',
+            'throw' => true,
+            'report' => true,
+        ],
+
     ],
 
     /*
