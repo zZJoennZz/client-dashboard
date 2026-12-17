@@ -169,6 +169,10 @@ class AddonProductsAndTransactionsTest extends TestCase
             ->assertOk()
             ->assertJsonPath('url', 'https://checkout.stripe.test/session/cs_rfq_accept');
 
+        $quoteOrder = Order::query()->where('business_id', $business->id)->latest('id')->firstOrFail();
+        $this->assertSame('275.00', $quoteOrder->total);
+        $this->assertSame($product->name, $quoteOrder->items()->firstOrFail()->service_name);
+
         $this->assertDatabaseHas('member_addons', [
             'id' => $memberAddonId,
             'status' => MemberAddonStatus::Accepted->value,
