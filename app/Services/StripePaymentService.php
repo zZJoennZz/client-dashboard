@@ -632,9 +632,16 @@ class StripePaymentService
         if ($type === 'membership') {
             $membership = Membership::query()->find((int) ($metadata['membership_id'] ?? 0));
             if ($membership && $membership->stripe_checkout_session_id === ($session->id ?? null)) {
+                $metadata = $membership->metadata;
+                if (! is_array($metadata)) {
+                    $metadata = json_decode((string) $membership->getRawOriginal('metadata'), true) ?: [];
+                }
+
+                unset($metadata['pending_plan_id'], $metadata['pending_billing_interval']);
+
                 $membership->forceFill([
                     'stripe_checkout_session_id' => null,
-                    'metadata' => array_diff_key($membership->metadata ?? [], array_flip(['pending_plan_id', 'pending_billing_interval'])),
+                    'metadata' => $metadata,
                 ])->save();
             }
 
