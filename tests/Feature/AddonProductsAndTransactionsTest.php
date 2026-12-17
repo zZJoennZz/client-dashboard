@@ -315,6 +315,46 @@ class AddonProductsAndTransactionsTest extends TestCase
             ->assertJsonPath('cancel_at_period_end', true);
     }
 
+
+    public function test_addon_subscription_status_mapping_does_not_reactivate_unpaid_subscriptions(): void
+    {
+        $secret = 'whsec_addon_status_test';
+        config(['services.stripe.webhook_secret' => $secret]);
+        [$user, $business, $product] = $this->createMemberAndProduct(AddonPricingType::MonthlyLockin);
+        $memberAddon = MemberAddon::query()->create([
+            'member_id' => $business->id,
+            'addon_product_id' => $product->id,
+            'status' => MemberAddonStatus::Active,
+            'stripe_subscription_id' => 'sub_addon_status_test',
+        ]);
+
+        $this->postSignedWebhook('customer.subscription.updated', [
+            'id' => 'sub_addon_status_test',
+            'status' => 'past_due',
+            'cancel_at_period_end' => false,
+        ], $secret)->assertOk();
+        $this->assertSame(MemberAddonStatus::PendingPayment, $memberAddon->fresh()->status);
+
+        $this->postSignedWebhook('customer.subscription.updated', [
+            'id' => 'sub_addon_status_test',
+            'status' => 'unpaid',
+            'cancel_at_period_end' => false,
+        ], $secret)->assertOk();
+        $this->assertSame(MemberAddonStatus::PendingPayment, $memberAddon->fresh()->status);
+
+        $this->postSignedWebhook('customer.subscription.updated', [
+            'id' => 'sub_addon_status_test',
+            'status' => 'active',
+            'cancel_at_period_end' => false,
+        ], $secret)->assertOk();
+        $this->assertSame(MemberAddonStatus::Active, $memberAddon->fresh()->status);
+
+        $this->postSignedWebhook('customer.subscription.deleted', [
+            'id' => 'sub_addon_status_test',
+        ], $secret)->assertOk();
+        $this->assertSame(MemberAddonStatus::Cancelled, $memberAddon->fresh()->status);
+    }
+
     public function test_backfill_records_only_attempted_stripe_invoices(): void
     {
         $business = Business::factory()->create();
