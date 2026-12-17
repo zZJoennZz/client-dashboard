@@ -559,9 +559,11 @@ class StripePaymentService
         $metadata = $this->metadataToArray($session->metadata ?? null);
         $type = $metadata['checkout_type'] ?? null;
 
-        if ($type === 'membership' && isset($session->id)) {
+        if ($type === 'membership' && isset($session->id)
+            && in_array($session->payment_status ?? null, ['paid', 'no_payment_required'], true)) {
             $this->completeMembershipCheckoutSession((string) $session->id);
-        } elseif ($type === 'addon_order' && isset($session->id)) {
+        } elseif ($type === 'addon_order' && isset($session->id)
+            && ($session->payment_status ?? null) === 'paid') {
             $this->completeOrderCheckoutSession((string) $session->id);
         } elseif ($type === 'addon_product') {
             $this->transactionSync()->handleOrderCheckoutSession($session);
@@ -716,7 +718,8 @@ class StripePaymentService
             $memberAddon->forceFill([
                 'status' => match ($subscription->status ?? null) {
                     'active', 'trialing' => MemberAddonStatus::Active,
-                    'past_due', 'unpaid', 'incomplete', 'incomplete_expired', 'paused' => MemberAddonStatus::PendingPayment,
+                    'past_due', 'unpaid', 'incomplete', 'paused' => MemberAddonStatus::PendingPayment,
+                    'incomplete_expired' => MemberAddonStatus::Cancelled,
                     'canceled' => MemberAddonStatus::Cancelled,
                     default => $memberAddon->status,
                 },
