@@ -219,7 +219,7 @@ class StripeTransactionSyncService
         ));
     }
 
-    public function handleCheckoutSession(object $session, bool $asyncFailure = false): void
+    public function handleCheckoutSession(object $session, bool $asyncFailure = false, bool $expired = false): void
     {
         $metadata = $this->metadata($session->metadata ?? null);
         if (($metadata['checkout_type'] ?? null) !== 'addon_product') {
@@ -233,17 +233,19 @@ class StripeTransactionSyncService
 
         $paymentIntentId = $this->stripeId($session->payment_intent ?? null);
         $isPaid = ($session->payment_status ?? null) === 'paid';
-        DB::transaction(function () use ($memberAddon, $session, $paymentIntentId, $isPaid, $asyncFailure): void {
+        DB::transaction(function () use ($memberAddon, $session, $paymentIntentId, $isPaid, $asyncFailure, $expired): void {
             $locked = MemberAddon::query()->lockForUpdate()->findOrFail($memberAddon->id);
             $pricingType = $this->pricingType($locked);
             $locked->forceFill([
                 'stripe_checkout_session_id' => $session->id ?? $locked->stripe_checkout_session_id,
                 'stripe_payment_intent_id' => $paymentIntentId ?: $locked->stripe_payment_intent_id,
-                'status' => $asyncFailure
-                    ? ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::PendingPayment)
-                    : ($isPaid
-                        ? MemberAddonStatus::Active
-                        : ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::PendingPayment)),
+                'status' => $expired
+                    ? ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::Expired)
+                    : ($asyncFailure
+                        ? ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::PendingPayment)
+                        : ($isPaid
+                            ? MemberAddonStatus::Active
+                            : ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::PendingPayment))),
             ])->save();
 
             if (in_array($pricingType, [AddonPricingType::MonthlyLockin, AddonPricingType::MonthlySetupFee], true)) {
@@ -276,7 +278,7 @@ class StripeTransactionSyncService
                 ]);
                 $transaction->forceFill([
                     'stripe_id' => $paymentIntentId ?: $transaction->stripe_id,
-                    'status' => $asyncFailure
+                    'status' => ($asyncFailure || $expired)
                         ? TransactionStatus::Failed
                         : ($isPaid ? TransactionStatus::Succeeded : TransactionStatus::Pending),
                     'paid_at' => $isPaid ? now() : null,
