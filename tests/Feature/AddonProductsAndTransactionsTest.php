@@ -229,6 +229,13 @@ class AddonProductsAndTransactionsTest extends TestCase
             'currency' => 'usd',
             'metadata' => ['order_id' => (string) $paidOrder->id],
         ];
+        $sync->handleOrderPaymentIntent((object) [
+            'id' => 'pi_order_paid',
+            'amount' => 3000,
+            'amount_received' => 3000,
+            'currency' => 'usd',
+            'metadata' => ['order_id' => (string) $paidOrder->id],
+        ], true);
         $sync->handleOrderCheckoutSession($paidSession);
         $sync->handleOrderCheckoutSession($paidSession);
 
