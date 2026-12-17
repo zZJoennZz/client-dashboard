@@ -173,8 +173,7 @@ class StripePaymentService
             'expand' => ['subscription'],
         ]);
 
-        $isPaid = in_array($session->payment_status, ['paid', 'no_payment_required'], true)
-            || $session->status === 'complete';
+        $isPaid = in_array($session->payment_status, ['paid', 'no_payment_required'], true);
 
         if (! $isPaid) {
             throw ValidationException::withMessages([
@@ -540,8 +539,9 @@ class StripePaymentService
 
         match ($event->type) {
             'checkout.session.completed' => $this->handleCheckoutCompletedWebhook($object),
-            'checkout.session.async_payment_succeeded' => $this->transactionSync()->handleCheckoutSession($object),
-            'checkout.session.async_payment_failed' => $this->transactionSync()->handleCheckoutSession($object, true),
+            'checkout.session.async_payment_succeeded' => $this->handleAsyncCheckoutSucceededWebhook($object),
+            'checkout.session.async_payment_failed' => $this->handleAsyncCheckoutFailedWebhook($object),
+            'checkout.session.expired' => $this->handleCheckoutExpiredWebhook($object),
             'payment_intent.succeeded' => $this->transactionSync()->handlePaymentIntent($object, true),
             'payment_intent.payment_failed' => $this->transactionSync()->handlePaymentIntent($object, false),
             'invoice.paid' => $this->handleInvoiceSucceededWebhook($object),
@@ -565,6 +565,75 @@ class StripePaymentService
             $this->completeOrderCheckoutSession((string) $session->id);
         } elseif ($type === 'addon_product') {
             $this->transactionSync()->handleCheckoutSession($session);
+        }
+    }
+
+
+    private function handleAsyncCheckoutSucceededWebhook(object $session): void
+    {
+        $metadata = $this->metadataToArray($session->metadata ?? null);
+        if (($metadata['checkout_type'] ?? null) === 'membership' && isset($session->id)) {
+            $this->completeMembershipCheckoutSession((string) $session->id);
+
+            return;
+        }
+
+        if (($metadata['checkout_type'] ?? null) === 'addon_order' && isset($session->id)) {
+            $this->completeOrderCheckoutSession((string) $session->id);
+
+            return;
+        }
+
+        $this->transactionSync()->handleCheckoutSession($session);
+    }
+
+    private function handleAsyncCheckoutFailedWebhook(object $session): void
+    {
+        $metadata = $this->metadataToArray($session->metadata ?? null);
+        if (($metadata['checkout_type'] ?? null) === 'membership') {
+            $membership = Membership::query()->find((int) ($metadata['membership_id'] ?? 0));
+            if ($membership && $membership->status !== 'active') {
+                $membership->forceFill(['payment_status' => 'past_due'])->save();
+            }
+
+            return;
+        }
+
+        if (($metadata['checkout_type'] ?? null) === 'addon_order') {
+            $this->transactionSync()->handleOrderCheckoutSession($session, true);
+
+            return;
+        }
+
+        $this->transactionSync()->handleCheckoutSession($session, true);
+    }
+
+    private function handleCheckoutExpiredWebhook(object $session): void
+    {
+        $metadata = $this->metadataToArray($session->metadata ?? null);
+        $type = $metadata['checkout_type'] ?? null;
+
+        if ($type === 'membership') {
+            $membership = Membership::query()->find((int) ($metadata['membership_id'] ?? 0));
+            if ($membership && $membership->stripe_checkout_session_id === ($session->id ?? null)
+                && $membership->status === 'pending_activation') {
+                $membership->forceFill([
+                    'stripe_checkout_session_id' => null,
+                    'metadata' => array_diff_key($membership->metadata ?? [], array_flip(['pending_plan_id', 'pending_billing_interval'])),
+                ])->save();
+            }
+
+            return;
+        }
+
+        if ($type === 'addon_order') {
+            $this->transactionSync()->handleOrderCheckoutSession($session, false, true);
+
+            return;
+        }
+
+        if ($type === 'addon_product') {
+            $this->transactionSync()->handleCheckoutSession($session, true);
         }
     }
 
@@ -643,9 +712,12 @@ class StripePaymentService
             ->first();
         if ($memberAddon) {
             $memberAddon->forceFill([
-                'status' => ($subscription->status ?? null) === 'canceled'
-                    ? MemberAddonStatus::Cancelled
-                    : MemberAddonStatus::Active,
+                'status' => match ($subscription->status ?? null) {
+                    'active', 'trialing' => MemberAddonStatus::Active,
+                    'past_due', 'unpaid', 'incomplete', 'incomplete_expired', 'paused' => MemberAddonStatus::PendingPayment,
+                    'canceled' => MemberAddonStatus::Cancelled,
+                    default => $memberAddon->status,
+                },
                 'cancel_at_period_end' => (bool) ($subscription->cancel_at_period_end ?? false),
                 'cancelled_at' => ($subscription->status ?? null) === 'canceled'
                     ? ($memberAddon->cancelled_at ?? now())
