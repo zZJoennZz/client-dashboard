@@ -564,6 +564,7 @@ class StripePaymentService
         } elseif ($type === 'addon_order' && isset($session->id)) {
             $this->completeOrderCheckoutSession((string) $session->id);
         } elseif ($type === 'addon_product') {
+            $this->transactionSync()->handleOrderCheckoutSession($session);
             $this->transactionSync()->handleCheckoutSession($session);
         }
     }
@@ -584,6 +585,9 @@ class StripePaymentService
             return;
         }
 
+        if (($metadata['checkout_type'] ?? null) === 'addon_product') {
+            $this->transactionSync()->handleOrderCheckoutSession($session);
+        }
         $this->transactionSync()->handleCheckoutSession($session);
     }
 
@@ -599,12 +603,9 @@ class StripePaymentService
             return;
         }
 
-        if (($metadata['checkout_type'] ?? null) === 'addon_order') {
+        if (in_array(($metadata['checkout_type'] ?? null), ['addon_order', 'addon_product'], true)) {
             $this->transactionSync()->handleOrderCheckoutSession($session, true);
-
-            return;
         }
-
         $this->transactionSync()->handleCheckoutSession($session, true);
     }
 
@@ -633,6 +634,7 @@ class StripePaymentService
         }
 
         if ($type === 'addon_product') {
+            $this->transactionSync()->handleOrderCheckoutSession($session, false, true);
             $this->transactionSync()->handleCheckoutSession($session, true);
         }
     }
@@ -657,7 +659,7 @@ class StripePaymentService
 
         $periodEnd = data_get($invoice, 'lines.data.0.period.end');
         $membership->forceFill([
-            'status' => 'active',
+            'status' => $membership->status === 'cancelled' ? 'cancelled' : 'active',
             'payment_status' => 'paid',
             ...($periodEnd ? ['end_date' => Carbon::createFromTimestamp((int) $periodEnd)] : []),
         ])->save();
@@ -695,8 +697,8 @@ class StripePaymentService
             $periodEnd = $this->extractPeriodEnd($subscription);
             $status = match ($subscription->status ?? null) {
                 'active', 'trialing' => 'active',
-                'past_due', 'unpaid' => 'delinquent',
-                'canceled' => 'cancelled',
+                'past_due', 'unpaid', 'incomplete', 'paused' => 'delinquent',
+                'canceled', 'incomplete_expired' => 'cancelled',
                 default => $membership->status,
             };
 
