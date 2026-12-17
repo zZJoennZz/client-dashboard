@@ -9,6 +9,7 @@ use App\Enums\TransactionType;
 use App\Models\AddonProduct;
 use App\Models\Business;
 use App\Models\MemberAddon;
+use App\Models\Order;
 use App\Models\Membership;
 use App\Models\MembershipPlan;
 use App\Models\Transaction;
@@ -104,6 +105,17 @@ class AddonProductsAndTransactionsTest extends TestCase
             'stripe_id' => 'cs_addon_pending',
             'status' => TransactionStatus::Pending->value,
         ]);
+        $order = Order::query()->where('business_id', $business->id)->latest('id')->firstOrFail();
+        $this->assertSame('30.00', $order->total);
+        $this->assertSame('unpaid', $order->payment_status);
+        $this->assertSame($product->name, $order->items()->firstOrFail()->service_name);
+        $this->assertDatabaseHas('transactions', [
+            'transactionable_type' => Order::class,
+            'transactionable_id' => $order->id,
+            'stripe_id' => 'cs_addon_pending',
+            'type' => TransactionType::AddonOneTime->value,
+            'status' => TransactionStatus::Pending->value,
+        ]);
     }
 
     public function test_quote_request_can_be_quoted_and_accepted_by_an_active_member(): void
@@ -157,6 +169,10 @@ class AddonProductsAndTransactionsTest extends TestCase
             ->assertOk()
             ->assertJsonPath('url', 'https://checkout.stripe.test/session/cs_rfq_accept');
 
+        $quoteOrder = Order::query()->where('business_id', $business->id)->latest('id')->firstOrFail();
+        $this->assertSame('275.00', $quoteOrder->total);
+        $this->assertSame($product->name, $quoteOrder->items()->firstOrFail()->service_name);
+
         $this->assertDatabaseHas('member_addons', [
             'id' => $memberAddonId,
             'status' => MemberAddonStatus::Accepted->value,
@@ -185,6 +201,94 @@ class AddonProductsAndTransactionsTest extends TestCase
             ->postJson(route('dashboard.member-addons.accept', $memberAddonId))
             ->assertOk()
             ->assertJsonPath('url', 'https://checkout.stripe.test/session/cs_rfq_retry');
+    }
+
+
+    public function test_addon_order_payment_sync_handles_success_failure_and_expiration_idempotently(): void
+    {
+        $business = Business::factory()->create();
+        $user = User::factory()->create();
+        $sync = app(StripeTransactionSyncService::class);
+
+        $paidOrder = Order::factory()->create([
+            'business_id' => $business->id,
+            'user_id' => $user->id,
+            'subtotal' => '30.00',
+            'total' => '30.00',
+            'stripe_checkout_session_id' => 'cs_order_paid',
+        ]);
+        $paidOrder->transactions()->create([
+            'member_id' => $business->id,
+            'type' => TransactionType::AddonOneTime,
+            'stripe_id' => 'cs_order_paid',
+            'amount' => '30.00',
+            'currency' => 'USD',
+            'status' => TransactionStatus::Pending,
+        ]);
+        $paidSession = (object) [
+            'id' => 'cs_order_paid',
+            'payment_status' => 'paid',
+            'payment_intent' => 'pi_order_paid',
+            'amount_total' => 3000,
+            'currency' => 'usd',
+            'metadata' => ['order_id' => (string) $paidOrder->id],
+        ];
+        $sync->handleOrderPaymentIntent((object) [
+            'id' => 'pi_order_paid',
+            'amount' => 3000,
+            'amount_received' => 3000,
+            'currency' => 'usd',
+            'metadata' => ['order_id' => (string) $paidOrder->id],
+        ], true);
+        $sync->handleOrderCheckoutSession($paidSession);
+        $sync->handleOrderCheckoutSession($paidSession);
+
+        $this->assertSame('paid', $paidOrder->fresh()->payment_status);
+        $this->assertSame(1, $paidOrder->payments()->where('reference', 'pi_order_paid')->count());
+        $this->assertDatabaseHas('transactions', [
+            'transactionable_type' => Order::class,
+            'transactionable_id' => $paidOrder->id,
+            'stripe_id' => 'pi_order_paid',
+            'status' => TransactionStatus::Succeeded->value,
+        ]);
+        $this->assertSame(1, $paidOrder->transactions()->where('status', TransactionStatus::Succeeded->value)->count());
+
+        foreach ([
+            ['id' => 'cs_order_failed', 'failed' => true, 'expired' => false],
+            ['id' => 'cs_order_expired', 'failed' => false, 'expired' => true],
+        ] as $scenario) {
+            $order = Order::factory()->create([
+                'business_id' => $business->id,
+                'user_id' => $user->id,
+                'subtotal' => '30.00',
+                'total' => '30.00',
+                'stripe_checkout_session_id' => $scenario['id'],
+            ]);
+            $order->transactions()->create([
+                'member_id' => $business->id,
+                'type' => TransactionType::AddonOneTime,
+                'stripe_id' => $scenario['id'],
+                'amount' => '30.00',
+                'currency' => 'USD',
+                'status' => TransactionStatus::Pending,
+            ]);
+
+            $sync->handleOrderCheckoutSession((object) [
+                'id' => $scenario['id'],
+                'payment_status' => 'unpaid',
+                'amount_total' => 3000,
+                'currency' => 'usd',
+                'metadata' => ['order_id' => (string) $order->id],
+            ], $scenario['failed'], $scenario['expired']);
+
+            $this->assertDatabaseHas('transactions', [
+                'transactionable_type' => Order::class,
+                'transactionable_id' => $order->id,
+                'stripe_id' => $scenario['id'],
+                'status' => TransactionStatus::Failed->value,
+            ]);
+            $this->assertSame('unpaid', $order->fresh()->payment_status);
+        }
     }
 
     public function test_monthly_addon_cancellation_is_blocked_until_lock_in_expires(): void
@@ -220,6 +324,154 @@ class AddonProductsAndTransactionsTest extends TestCase
         $this->postJson(route('dashboard.member-addons.cancel', $memberAddon))
             ->assertOk()
             ->assertJsonPath('cancel_at_period_end', true);
+    }
+
+
+
+    public function test_async_addon_checkout_success_and_failure_update_member_addon_and_ledger(): void
+    {
+        $secret = 'whsec_addon_async_test';
+        config(['services.stripe.webhook_secret' => $secret]);
+        [$user, $business, $product] = $this->createMemberAndProduct();
+
+        $failedAddon = MemberAddon::query()->create([
+            'member_id' => $business->id,
+            'addon_product_id' => $product->id,
+            'status' => MemberAddonStatus::PendingPayment,
+            'stripe_checkout_session_id' => 'cs_addon_async_failed',
+        ]);
+        $failedAddon->transactions()->create([
+            'member_id' => $business->id,
+            'type' => TransactionType::AddonOneTime,
+            'stripe_id' => 'cs_addon_async_failed',
+            'amount' => '30.00',
+            'currency' => 'USD',
+            'status' => TransactionStatus::Pending,
+        ]);
+
+        $this->postSignedWebhook('checkout.session.async_payment_failed', [
+            'id' => 'cs_addon_async_failed',
+            'payment_status' => 'unpaid',
+            'payment_intent' => 'pi_addon_async_failed',
+            'metadata' => [
+                'checkout_type' => 'addon_product',
+                'member_addon_id' => (string) $failedAddon->id,
+            ],
+        ], $secret)->assertOk();
+
+        $this->assertSame(MemberAddonStatus::PendingPayment, $failedAddon->fresh()->status);
+        $this->assertDatabaseHas('transactions', [
+            'transactionable_type' => MemberAddon::class,
+            'transactionable_id' => $failedAddon->id,
+            'stripe_id' => 'pi_addon_async_failed',
+            'status' => TransactionStatus::Failed->value,
+        ]);
+
+        $paidAddon = MemberAddon::query()->create([
+            'member_id' => $business->id,
+            'addon_product_id' => $product->id,
+            'status' => MemberAddonStatus::PendingPayment,
+            'stripe_checkout_session_id' => 'cs_addon_async_paid',
+        ]);
+        $paidAddon->transactions()->create([
+            'member_id' => $business->id,
+            'type' => TransactionType::AddonOneTime,
+            'stripe_id' => 'cs_addon_async_paid',
+            'amount' => '30.00',
+            'currency' => 'USD',
+            'status' => TransactionStatus::Pending,
+        ]);
+
+        $this->postSignedWebhook('checkout.session.async_payment_succeeded', [
+            'id' => 'cs_addon_async_paid',
+            'payment_status' => 'paid',
+            'amount_total' => 3000,
+            'currency' => 'usd',
+            'payment_intent' => 'pi_addon_async_paid',
+            'metadata' => [
+                'checkout_type' => 'addon_product',
+                'member_addon_id' => (string) $paidAddon->id,
+            ],
+        ], $secret)->assertOk();
+
+        $this->assertSame(MemberAddonStatus::Active, $paidAddon->fresh()->status);
+        $this->assertDatabaseHas('transactions', [
+            'transactionable_type' => MemberAddon::class,
+            'transactionable_id' => $paidAddon->id,
+            'stripe_id' => 'pi_addon_async_paid',
+            'status' => TransactionStatus::Succeeded->value,
+        ]);
+
+        $expiredAddon = MemberAddon::query()->create([
+            'member_id' => $business->id,
+            'addon_product_id' => $product->id,
+            'status' => MemberAddonStatus::PendingPayment,
+            'stripe_checkout_session_id' => 'cs_addon_expired',
+        ]);
+        $expiredAddon->transactions()->create([
+            'member_id' => $business->id,
+            'type' => TransactionType::AddonOneTime,
+            'stripe_id' => 'cs_addon_expired',
+            'amount' => '30.00',
+            'currency' => 'USD',
+            'status' => TransactionStatus::Pending,
+        ]);
+
+        $this->postSignedWebhook('checkout.session.expired', [
+            'id' => 'cs_addon_expired',
+            'payment_status' => 'unpaid',
+            'metadata' => [
+                'checkout_type' => 'addon_product',
+                'member_addon_id' => (string) $expiredAddon->id,
+            ],
+        ], $secret)->assertOk();
+
+        $this->assertSame(MemberAddonStatus::Expired, $expiredAddon->fresh()->status);
+        $this->assertDatabaseHas('transactions', [
+            'transactionable_type' => MemberAddon::class,
+            'transactionable_id' => $expiredAddon->id,
+            'stripe_id' => 'cs_addon_expired',
+            'status' => TransactionStatus::Failed->value,
+        ]);
+    }
+
+    public function test_addon_subscription_status_mapping_does_not_reactivate_unpaid_subscriptions(): void
+    {
+        $secret = 'whsec_addon_status_test';
+        config(['services.stripe.webhook_secret' => $secret]);
+        [$user, $business, $product] = $this->createMemberAndProduct(AddonPricingType::MonthlyLockin);
+        $memberAddon = MemberAddon::query()->create([
+            'member_id' => $business->id,
+            'addon_product_id' => $product->id,
+            'status' => MemberAddonStatus::Active,
+            'stripe_subscription_id' => 'sub_addon_status_test',
+        ]);
+
+        $this->postSignedWebhook('customer.subscription.updated', [
+            'id' => 'sub_addon_status_test',
+            'status' => 'past_due',
+            'cancel_at_period_end' => false,
+        ], $secret)->assertOk();
+        $this->assertSame(MemberAddonStatus::PendingPayment, $memberAddon->fresh()->status);
+
+        $this->postSignedWebhook('customer.subscription.updated', [
+            'id' => 'sub_addon_status_test',
+            'status' => 'unpaid',
+            'cancel_at_period_end' => false,
+        ], $secret)->assertOk();
+        $this->assertSame(MemberAddonStatus::PendingPayment, $memberAddon->fresh()->status);
+
+        $this->postSignedWebhook('customer.subscription.updated', [
+            'id' => 'sub_addon_status_test',
+            'status' => 'active',
+            'cancel_at_period_end' => false,
+        ], $secret)->assertOk();
+        $this->assertSame(MemberAddonStatus::Active, $memberAddon->fresh()->status);
+
+        $this->postSignedWebhook('customer.subscription.deleted', [
+            'id' => 'sub_addon_status_test',
+        ], $secret)->assertOk();
+        $this->assertSame(MemberAddonStatus::Cancelled, $memberAddon->fresh()->status);
     }
 
     public function test_backfill_records_only_attempted_stripe_invoices(): void

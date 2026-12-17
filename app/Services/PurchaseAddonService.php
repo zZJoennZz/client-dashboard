@@ -110,6 +110,34 @@ class PurchaseAddonService
         ]));
 
         $transactionType = $this->transactionType($pricingType);
+        $order = null;
+        $isOneTimePurchase = in_array($pricingType, [AddonPricingType::OneTime, AddonPricingType::Rfq], true);
+        if ($isOneTimePurchase) {
+            $order = DB::transaction(function () use ($business, $user, $product, $amountInCents, $memberAddon): Order {
+                $order = Order::query()->create([
+                    'order_number' => $this->generateOrderNumber(),
+                    'business_id' => $business->id,
+                    'user_id' => $user->id,
+                    'status' => 'submitted',
+                    'payment_status' => 'unpaid',
+                    'subtotal' => '0.00',
+                    'total' => '0.00',
+                    'currency' => strtoupper($product->currency ?: 'USD'),
+                    'notes' => 'Add-on purchase: '.$product->name.' (Member add-on #'.$memberAddon->id.')',
+                    'submitted_at' => now(),
+                ]);
+                $order->items()->create([
+                    'service_id' => null,
+                    'service_name' => $product->name,
+                    'service_description' => $product->description,
+                    'unit_price' => Order::formatCents($amountInCents),
+                    'quantity' => 1,
+                ]);
+
+                return $order->fresh('items');
+            });
+        }
+
         try {
             $customerId = $this->stripe->ensureCustomer($business, $user);
             $metadata = [
@@ -118,6 +146,7 @@ class PurchaseAddonService
                 'business_id' => (string) $business->id,
                 'addon_product_id' => (string) $product->id,
                 'pricing_type' => $pricingType->value,
+                ...($order ? ['order_id' => (string) $order->id, 'order_number' => $order->order_number] : []),
             ];
             $lineItems = $this->lineItems($product, $amountInCents, $memberAddon, $pricingType);
             $mode = in_array($pricingType, [AddonPricingType::MonthlyLockin, AddonPricingType::MonthlySetupFee], true)
@@ -139,7 +168,7 @@ class PurchaseAddonService
             }
 
             $session = $this->stripe->client()->checkout->sessions->create($sessionOptions);
-            DB::transaction(function () use ($memberAddon, $session, $transactionType, $amountInCents, $product, $pricingType): void {
+            DB::transaction(function () use ($memberAddon, $session, $transactionType, $amountInCents, $product, $pricingType, $order): void {
                 $memberAddon->forceFill([
                     'stripe_checkout_session_id' => $session->id,
                     'pricing_type' => $pricingType,
@@ -150,6 +179,18 @@ class PurchaseAddonService
                         ? MemberAddonStatus::Accepted
                         : MemberAddonStatus::PendingPayment,
                 ])->save();
+
+                if ($order) {
+                    $order->forceFill(['stripe_checkout_session_id' => $session->id])->save();
+                    $order->transactions()->create([
+                        'member_id' => $order->business_id,
+                        'type' => TransactionType::AddonOneTime,
+                        'stripe_id' => $session->id,
+                        'amount' => Order::formatCents($amountInCents),
+                        'currency' => strtoupper($product->currency ?: 'USD'),
+                        'status' => TransactionStatus::Pending,
+                    ]);
+                }
 
                 if ($transactionType !== null && ! in_array($pricingType, [AddonPricingType::MonthlyLockin, AddonPricingType::MonthlySetupFee], true)) {
                     $memberAddon->transactions()->create([
@@ -169,11 +210,15 @@ class PurchaseAddonService
                 'member_addon' => $memberAddon->fresh(['addonProduct']),
             ];
         } catch (Throwable $exception) {
-            DB::transaction(function () use ($memberAddon, $pricingType, $amountInCents, $product): void {
+            DB::transaction(function () use ($memberAddon, $pricingType, $amountInCents, $product, $order): void {
                 $memberAddon->forceFill([
                     'status' => MemberAddonStatus::Cancelled,
                     'cancelled_at' => now(),
                 ])->save();
+
+                if ($order) {
+                    $order->forceFill(['status' => 'cancelled'])->save();
+                }
 
                 foreach ($this->failedComponents($pricingType, $amountInCents, $product, $memberAddon) as $component) {
                     $memberAddon->transactions()->create([
@@ -188,6 +233,16 @@ class PurchaseAddonService
 
             throw $exception;
         }
+    }
+
+
+    private function generateOrderNumber(): string
+    {
+        do {
+            $number = 'ORD-'.now()->format('Ymd').'-'.strtoupper(substr(bin2hex(random_bytes(3)), 0, 6));
+        } while (Order::withTrashed()->where('order_number', $number)->exists());
+
+        return $number;
     }
 
     /**

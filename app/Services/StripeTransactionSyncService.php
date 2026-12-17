@@ -39,6 +39,147 @@ class StripeTransactionSyncService
         ));
     }
 
+
+
+    public function handleOrderPaymentIntent(object $intent, bool $succeeded): void
+    {
+        $metadata = $this->metadata($intent->metadata ?? null);
+        $orderId = (int) ($metadata['order_id'] ?? 0);
+        $paymentIntentId = (string) ($intent->id ?? '');
+        if ($orderId <= 0 || $paymentIntentId === '') {
+            return;
+        }
+
+        DB::transaction(function () use ($orderId, $intent, $paymentIntentId, $succeeded): void {
+            $order = Order::query()->lockForUpdate()->find($orderId);
+            if (! $order) {
+                return;
+            }
+
+            $pending = $order->transactions()
+                ->where('status', TransactionStatus::Pending->value)
+                ->where('type', TransactionType::AddonOneTime->value)
+                ->first();
+            if ($pending && $pending->stripe_id !== $paymentIntentId
+                && ! $order->transactions()->where('stripe_id', $paymentIntentId)->where('type', TransactionType::AddonOneTime->value)->exists()) {
+                $pending->forceFill(['stripe_id' => $paymentIntentId])->save();
+            }
+
+            if ($succeeded) {
+                $alreadyRecorded = $order->payments()->where('reference', $paymentIntentId)->where('status', 'confirmed')->exists();
+                if (! $alreadyRecorded) {
+                    $order->payments()->create([
+                        'amount' => Order::formatCents((int) ($intent->amount_received ?? $intent->amount ?? 0)),
+                        'currency' => strtoupper((string) ($intent->currency ?? $order->currency)),
+                        'payment_date' => now()->toDateString(),
+                        'method' => 'stripe',
+                        'reference' => $paymentIntentId,
+                        'notes' => 'Paid via Stripe PaymentIntent',
+                        'recorded_by' => $order->user_id,
+                        'status' => 'confirmed',
+                    ]);
+                }
+                $order->synchronizePaymentStatus();
+            }
+
+            $amount = (int) ($succeeded
+                ? ($intent->amount_received ?? $intent->amount ?? 0)
+                : ($intent->amount ?? 0));
+            $this->upsertTransaction(
+                $order,
+                $order->business_id,
+                TransactionType::AddonOneTime,
+                $paymentIntentId,
+                $amount,
+                (string) ($intent->currency ?? $order->currency),
+                $succeeded ? TransactionStatus::Succeeded : TransactionStatus::Failed,
+                $succeeded ? now() : null,
+                $this->stripeDetails([
+                    'payment_intent_id' => $paymentIntentId,
+                    'gross_amount' => $amount,
+                    'failure_code' => data_get($intent, 'last_payment_error.code'),
+                    'failure_message' => data_get($intent, 'last_payment_error.message'),
+                ]),
+            );
+        });
+    }
+
+    public function handleOrderCheckoutSession(object $session, bool $failed = false, bool $expired = false): void
+    {
+        $metadata = $this->metadata($session->metadata ?? null);
+        $orderId = (int) ($metadata['order_id'] ?? 0);
+        if ($orderId <= 0) {
+            return;
+        }
+
+        $paymentIntentId = $this->stripeId($session->payment_intent ?? null);
+        $reference = $paymentIntentId ?: (string) ($session->id ?? '');
+        if ($reference === '') {
+            return;
+        }
+
+        DB::transaction(function () use ($orderId, $session, $failed, $expired, $paymentIntentId, $reference): void {
+            $order = Order::query()->lockForUpdate()->find($orderId);
+            if (! $order) {
+                return;
+            }
+
+            $status = $failed ? TransactionStatus::Failed
+                : ($expired ? TransactionStatus::Failed : TransactionStatus::Pending);
+            if (! $failed && ! $expired && ($session->payment_status ?? null) === 'paid') {
+                $status = TransactionStatus::Succeeded;
+                $alreadyRecorded = $order->payments()->where('reference', $reference)->where('status', 'confirmed')->exists();
+                if (! $alreadyRecorded) {
+                    $order->payments()->create([
+                        'amount' => $order->total,
+                        'currency' => $order->currency,
+                        'payment_date' => now()->toDateString(),
+                        'method' => 'stripe',
+                        'reference' => $reference,
+                        'notes' => 'Paid via Stripe Checkout',
+                        'recorded_by' => $order->user_id,
+                        'status' => 'confirmed',
+                    ]);
+                }
+                $order->synchronizePaymentStatus();
+            }
+
+            $order->forceFill([
+                'stripe_checkout_session_id' => $session->id ?? $order->stripe_checkout_session_id,
+                'stripe_payment_intent_id' => $paymentIntentId ?: $order->stripe_payment_intent_id,
+                'status' => in_array($order->status, ['draft', 'cancelled'], true) && $status === TransactionStatus::Succeeded
+                    ? 'submitted'
+                    : $order->status,
+            ])->save();
+
+            $pending = $order->transactions()
+                ->where('stripe_id', (string) ($session->id ?? ''))
+                ->where('type', TransactionType::AddonOneTime->value)
+                ->where('status', TransactionStatus::Pending->value)
+                ->first();
+            if ($pending && $pending->stripe_id !== $reference
+                && ! $order->transactions()->where('stripe_id', $reference)->where('type', TransactionType::AddonOneTime->value)->exists()) {
+                $pending->forceFill(['stripe_id' => $reference])->save();
+            }
+
+            $this->upsertTransaction(
+                $order,
+                $order->business_id,
+                TransactionType::AddonOneTime,
+                $reference,
+                (int) ($session->amount_total ?? Order::amountInCents($order->total)),
+                (string) ($session->currency ?? $order->currency),
+                $status,
+                $status === TransactionStatus::Succeeded ? now() : null,
+                $this->stripeDetails([
+                    'payment_intent_id' => $paymentIntentId,
+                    'gross_amount' => (int) ($session->amount_total ?? Order::amountInCents($order->total)),
+                    'failure_code' => $failed ? 'checkout_payment_failed' : ($expired ? 'checkout_expired' : null),
+                ]),
+            );
+        });
+    }
+
     public function recordMembershipCheckout(Membership $membership, object $session, string $sessionId): void
     {
         $subscriptionObject = is_object($session->subscription) ? $session->subscription : null;
@@ -78,7 +219,7 @@ class StripeTransactionSyncService
         ));
     }
 
-    public function handleCheckoutSession(object $session, bool $asyncFailure = false): void
+    public function handleCheckoutSession(object $session, bool $asyncFailure = false, bool $expired = false): void
     {
         $metadata = $this->metadata($session->metadata ?? null);
         if (($metadata['checkout_type'] ?? null) !== 'addon_product') {
@@ -92,18 +233,19 @@ class StripeTransactionSyncService
 
         $paymentIntentId = $this->stripeId($session->payment_intent ?? null);
         $isPaid = ($session->payment_status ?? null) === 'paid';
-        DB::transaction(function () use ($memberAddon, $session, $paymentIntentId, $isPaid, $asyncFailure): void {
+        DB::transaction(function () use ($memberAddon, $session, $paymentIntentId, $isPaid, $asyncFailure, $expired): void {
             $locked = MemberAddon::query()->lockForUpdate()->findOrFail($memberAddon->id);
             $pricingType = $this->pricingType($locked);
             $locked->forceFill([
                 'stripe_checkout_session_id' => $session->id ?? $locked->stripe_checkout_session_id,
                 'stripe_payment_intent_id' => $paymentIntentId ?: $locked->stripe_payment_intent_id,
-                'status' => $asyncFailure
-                    ? ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::Cancelled)
-                    : ($isPaid
-                        ? MemberAddonStatus::Active
-                        : ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::PendingPayment)),
-                ...($asyncFailure ? ['cancelled_at' => now()] : []),
+                'status' => $expired
+                    ? ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::Expired)
+                    : ($asyncFailure
+                        ? ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::PendingPayment)
+                        : ($isPaid
+                            ? MemberAddonStatus::Active
+                            : ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::PendingPayment))),
             ])->save();
 
             if (in_array($pricingType, [AddonPricingType::MonthlyLockin, AddonPricingType::MonthlySetupFee], true)) {
@@ -136,7 +278,7 @@ class StripeTransactionSyncService
                 ]);
                 $transaction->forceFill([
                     'stripe_id' => $paymentIntentId ?: $transaction->stripe_id,
-                    'status' => $asyncFailure
+                    'status' => ($asyncFailure || $expired)
                         ? TransactionStatus::Failed
                         : ($isPaid ? TransactionStatus::Succeeded : TransactionStatus::Pending),
                     'paid_at' => $isPaid ? now() : null,
@@ -280,7 +422,7 @@ class StripeTransactionSyncService
             }
 
             $membership->forceFill([
-                'status' => $succeeded ? 'active' : 'delinquent',
+                'status' => $membership->status === 'cancelled' ? 'cancelled' : ($succeeded ? 'active' : 'delinquent'),
                 'payment_status' => $succeeded ? 'paid' : 'past_due',
                 ...($succeeded && ($periodEnd = data_get($invoice, 'lines.data.0.period.end'))
                     ? ['end_date' => Carbon::createFromTimestamp((int) $periodEnd)]
