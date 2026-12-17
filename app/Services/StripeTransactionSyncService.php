@@ -88,6 +88,16 @@ class StripeTransactionSyncService
                     : $order->status,
             ])->save();
 
+            $pending = $order->transactions()
+                ->where('stripe_id', (string) ($session->id ?? ''))
+                ->where('type', TransactionType::AddonOneTime->value)
+                ->where('status', TransactionStatus::Pending->value)
+                ->first();
+            if ($pending && $pending->stripe_id !== $reference
+                && ! $order->transactions()->where('stripe_id', $reference)->where('type', TransactionType::AddonOneTime->value)->exists()) {
+                $pending->forceFill(['stripe_id' => $reference])->save();
+            }
+
             $this->upsertTransaction(
                 $order,
                 $order->business_id,
