@@ -267,7 +267,7 @@ class StripeMembershipAndAddonsTest extends TestCase
             'metadata' => [
                 'pending_plan_id' => $plan->id,
                 'pending_billing_interval' => 'month',
-                'keep_this' => 'metadata',
+                'keep_this' => 'keep_this',
             ],
         ]);
 
