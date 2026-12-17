@@ -695,7 +695,7 @@ class StripePaymentService
         }
 
         $membership->forceFill([
-            'status' => 'delinquent',
+            'status' => $membership->status === 'cancelled' ? 'cancelled' : 'delinquent',
             'payment_status' => 'past_due',
         ])->save();
     }
