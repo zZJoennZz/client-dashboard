@@ -710,15 +710,22 @@ class StripePaymentService
         $membership = Membership::query()->where('stripe_subscription_id', $subscriptionId)->first();
         if ($membership) {
             $periodEnd = $this->extractPeriodEnd($subscription);
-            $status = match ($subscription->status ?? null) {
+            $stripeStatus = $subscription->status ?? null;
+            $status = match ($stripeStatus) {
                 'active', 'trialing' => 'active',
                 'past_due', 'unpaid', 'incomplete', 'paused' => 'delinquent',
                 'canceled', 'incomplete_expired' => 'cancelled',
                 default => $membership->status,
             };
+            $paymentStatus = match ($stripeStatus) {
+                'active', 'trialing' => 'paid',
+                'past_due', 'unpaid', 'incomplete', 'paused' => 'past_due',
+                default => $membership->payment_status,
+            };
 
             $membership->forceFill([
-                'status' => $status,
+                'status' => $membership->status === 'cancelled' ? 'cancelled' : $status,
+                'payment_status' => $paymentStatus,
                 'cancel_at_period_end' => (bool) ($subscription->cancel_at_period_end ?? false),
                 ...($periodEnd ? ['end_date' => Carbon::createFromTimestamp($periodEnd)] : []),
             ])->save();
