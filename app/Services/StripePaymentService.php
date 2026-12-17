@@ -649,7 +649,7 @@ class StripePaymentService
 
         if ($type === 'addon_product') {
             $this->transactionSync()->handleOrderCheckoutSession($session, false, true);
-            $this->transactionSync()->handleCheckoutSession($session, true);
+            $this->transactionSync()->handleCheckoutSession($session, false, true);
         }
     }
 
