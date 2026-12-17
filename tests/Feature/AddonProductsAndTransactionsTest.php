@@ -323,6 +323,82 @@ class AddonProductsAndTransactionsTest extends TestCase
     }
 
 
+
+    public function test_async_addon_checkout_success_and_failure_update_member_addon_and_ledger(): void
+    {
+        $secret = 'whsec_addon_async_test';
+        config(['services.stripe.webhook_secret' => $secret]);
+        [$user, $business, $product] = $this->createMemberAndProduct();
+
+        $failedAddon = MemberAddon::query()->create([
+            'member_id' => $business->id,
+            'addon_product_id' => $product->id,
+            'status' => MemberAddonStatus::PendingPayment,
+            'stripe_checkout_session_id' => 'cs_addon_async_failed',
+        ]);
+        $failedAddon->transactions()->create([
+            'member_id' => $business->id,
+            'type' => TransactionType::AddonOneTime,
+            'stripe_id' => 'cs_addon_async_failed',
+            'amount' => '30.00',
+            'currency' => 'USD',
+            'status' => TransactionStatus::Pending,
+        ]);
+
+        $this->postSignedWebhook('checkout.session.async_payment_failed', [
+            'id' => 'cs_addon_async_failed',
+            'payment_status' => 'unpaid',
+            'payment_intent' => 'pi_addon_async_failed',
+            'metadata' => [
+                'checkout_type' => 'addon_product',
+                'member_addon_id' => (string) $failedAddon->id,
+            ],
+        ], $secret)->assertOk();
+
+        $this->assertSame(MemberAddonStatus::PendingPayment, $failedAddon->fresh()->status);
+        $this->assertDatabaseHas('transactions', [
+            'transactionable_type' => MemberAddon::class,
+            'transactionable_id' => $failedAddon->id,
+            'stripe_id' => 'pi_addon_async_failed',
+            'status' => TransactionStatus::Failed->value,
+        ]);
+
+        $paidAddon = MemberAddon::query()->create([
+            'member_id' => $business->id,
+            'addon_product_id' => $product->id,
+            'status' => MemberAddonStatus::PendingPayment,
+            'stripe_checkout_session_id' => 'cs_addon_async_paid',
+        ]);
+        $paidAddon->transactions()->create([
+            'member_id' => $business->id,
+            'type' => TransactionType::AddonOneTime,
+            'stripe_id' => 'cs_addon_async_paid',
+            'amount' => '30.00',
+            'currency' => 'USD',
+            'status' => TransactionStatus::Pending,
+        ]);
+
+        $this->postSignedWebhook('checkout.session.async_payment_succeeded', [
+            'id' => 'cs_addon_async_paid',
+            'payment_status' => 'paid',
+            'amount_total' => 3000,
+            'currency' => 'usd',
+            'payment_intent' => 'pi_addon_async_paid',
+            'metadata' => [
+                'checkout_type' => 'addon_product',
+                'member_addon_id' => (string) $paidAddon->id,
+            ],
+        ], $secret)->assertOk();
+
+        $this->assertSame(MemberAddonStatus::Active, $paidAddon->fresh()->status);
+        $this->assertDatabaseHas('transactions', [
+            'transactionable_type' => MemberAddon::class,
+            'transactionable_id' => $paidAddon->id,
+            'stripe_id' => 'pi_addon_async_paid',
+            'status' => TransactionStatus::Succeeded->value,
+        ]);
+    }
+
     public function test_addon_subscription_status_mapping_does_not_reactivate_unpaid_subscriptions(): void
     {
         $secret = 'whsec_addon_status_test';
