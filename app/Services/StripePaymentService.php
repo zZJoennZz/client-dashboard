@@ -542,8 +542,8 @@ class StripePaymentService
             'checkout.session.async_payment_succeeded' => $this->handleAsyncCheckoutSucceededWebhook($object),
             'checkout.session.async_payment_failed' => $this->handleAsyncCheckoutFailedWebhook($object),
             'checkout.session.expired' => $this->handleCheckoutExpiredWebhook($object),
-            'payment_intent.succeeded' => $this->transactionSync()->handlePaymentIntent($object, true),
-            'payment_intent.payment_failed' => $this->transactionSync()->handlePaymentIntent($object, false),
+            'payment_intent.succeeded' => $this->handlePaymentIntentSucceededWebhook($object),
+            'payment_intent.payment_failed' => $this->handlePaymentIntentFailedWebhook($object),
             'invoice.paid' => $this->handleInvoiceSucceededWebhook($object),
             'invoice.payment_succeeded' => $this->handleInvoiceSucceededWebhook($object),
             'invoice.payment_failed' => $this->handleInvoiceFailedWebhook($object),
@@ -552,6 +552,19 @@ class StripePaymentService
             'customer.subscription.deleted' => $this->handleSubscriptionDeletedWebhook($object),
             default => null,
         };
+    }
+
+
+    private function handlePaymentIntentSucceededWebhook(object $intent): void
+    {
+        $this->transactionSync()->handleOrderPaymentIntent($intent, true);
+        $this->transactionSync()->handlePaymentIntent($intent, true);
+    }
+
+    private function handlePaymentIntentFailedWebhook(object $intent): void
+    {
+        $this->transactionSync()->handleOrderPaymentIntent($intent, false);
+        $this->transactionSync()->handlePaymentIntent($intent, false);
     }
 
     private function handleCheckoutCompletedWebhook(object $session): void
