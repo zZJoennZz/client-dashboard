@@ -10,6 +10,7 @@ use App\Models\Service;
 use App\Models\User;
 use App\Services\StripePaymentService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Validation\ValidationException;
 use Mockery;
 use Stripe\StripeClient;
 use Tests\TestCase;
@@ -144,6 +145,92 @@ class StripeMembershipAndAddonsTest extends TestCase
         $this->assertSame(6, $membership->lock_in_months);
         $this->assertNotNull($membership->lock_in_ends_at);
         $this->assertTrue($membership->isLockedIn());
+    }
+
+
+    public function test_completed_checkout_session_without_paid_payment_does_not_activate_membership(): void
+    {
+        $plan = MembershipPlan::factory()->create();
+        $business = Business::factory()->create();
+        $membership = Membership::factory()->create([
+            'business_id' => $business->id,
+            'plan_id' => $plan->id,
+            'status' => 'pending_activation',
+            'payment_status' => 'unpaid',
+            'stripe_checkout_session_id' => 'cs_unpaid_membership',
+        ]);
+
+        $sessions = Mockery::mock();
+        $sessions->shouldReceive('retrieve')->once()->with('cs_unpaid_membership', ['expand' => ['subscription']])
+            ->andReturn((object) [
+                'id' => 'cs_unpaid_membership',
+                'status' => 'complete',
+                'payment_status' => 'unpaid',
+                'metadata' => [
+                    'checkout_type' => 'membership',
+                    'membership_id' => (string) $membership->id,
+                    'plan_id' => (string) $plan->id,
+                    'billing_interval' => 'month',
+                ],
+            ]);
+        $client = Mockery::mock(StripeClient::class);
+        $client->checkout = (object) ['sessions' => $sessions];
+        $service = new StripePaymentService($client);
+
+        try {
+            $service->completeMembershipCheckoutSession('cs_unpaid_membership');
+            $this->fail('An unpaid completed Checkout session must not activate a membership.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('payment', $exception->errors());
+        }
+
+        $this->assertSame('pending_activation', $membership->fresh()->status);
+        $this->assertSame('unpaid', $membership->fresh()->payment_status);
+    }
+
+    public function test_expired_membership_checkout_clears_only_its_pending_session(): void
+    {
+        $secret = 'whsec_membership_expired_test';
+        config(['services.stripe.webhook_secret' => $secret]);
+        $plan = MembershipPlan::factory()->create();
+        $business = Business::factory()->create();
+        $membership = Membership::factory()->create([
+            'business_id' => $business->id,
+            'plan_id' => $plan->id,
+            'status' => 'pending_activation',
+            'payment_status' => 'unpaid',
+            'stripe_checkout_session_id' => 'cs_membership_expired',
+            'metadata' => [
+                'pending_plan_id' => $plan->id,
+                'pending_billing_interval' => 'month',
+                'keep_this' => 'metadata',
+            ],
+        ]);
+
+        $payload = json_encode([
+            'id' => 'evt_membership_expired',
+            'type' => 'checkout.session.expired',
+            'data' => ['object' => [
+                'id' => 'cs_membership_expired',
+                'metadata' => [
+                    'checkout_type' => 'membership',
+                    'membership_id' => (string) $membership->id,
+                ],
+            ]],
+        ], JSON_THROW_ON_ERROR);
+        $timestamp = time();
+        $signature = hash_hmac('sha256', $timestamp.'.'.$payload, $secret);
+
+        $this->call('POST', route('stripe.webhook'), [], [], [], [
+            'HTTP_STRIPE_SIGNATURE' => "t={$timestamp},v1={$signature}",
+            'CONTENT_TYPE' => 'application/json',
+        ], $payload)->assertOk();
+
+        $membership->refresh();
+        $this->assertNull($membership->stripe_checkout_session_id);
+        $this->assertSame('pending_activation', $membership->status);
+        $this->assertSame('keep_this', $membership->metadata['keep_this']);
+        $this->assertArrayNotHasKey('pending_plan_id', $membership->metadata);
     }
 
     public function test_lock_in_period_blocks_self_cancellation_and_downgrades_until_expired(): void
