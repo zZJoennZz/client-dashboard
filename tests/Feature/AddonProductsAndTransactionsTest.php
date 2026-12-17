@@ -397,6 +397,38 @@ class AddonProductsAndTransactionsTest extends TestCase
             'stripe_id' => 'pi_addon_async_paid',
             'status' => TransactionStatus::Succeeded->value,
         ]);
+
+        $expiredAddon = MemberAddon::query()->create([
+            'member_id' => $business->id,
+            'addon_product_id' => $product->id,
+            'status' => MemberAddonStatus::PendingPayment,
+            'stripe_checkout_session_id' => 'cs_addon_expired',
+        ]);
+        $expiredAddon->transactions()->create([
+            'member_id' => $business->id,
+            'type' => TransactionType::AddonOneTime,
+            'stripe_id' => 'cs_addon_expired',
+            'amount' => '30.00',
+            'currency' => 'USD',
+            'status' => TransactionStatus::Pending,
+        ]);
+
+        $this->postSignedWebhook('checkout.session.expired', [
+            'id' => 'cs_addon_expired',
+            'payment_status' => 'unpaid',
+            'metadata' => [
+                'checkout_type' => 'addon_product',
+                'member_addon_id' => (string) $expiredAddon->id,
+            ],
+        ], $secret)->assertOk();
+
+        $this->assertSame(MemberAddonStatus::Expired, $expiredAddon->fresh()->status);
+        $this->assertDatabaseHas('transactions', [
+            'transactionable_type' => MemberAddon::class,
+            'transactionable_id' => $expiredAddon->id,
+            'stripe_id' => 'cs_addon_expired',
+            'status' => TransactionStatus::Failed->value,
+        ]);
     }
 
     public function test_addon_subscription_status_mapping_does_not_reactivate_unpaid_subscriptions(): void
