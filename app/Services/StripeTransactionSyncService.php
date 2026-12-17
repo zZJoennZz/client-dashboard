@@ -40,6 +40,70 @@ class StripeTransactionSyncService
     }
 
 
+
+    public function handleOrderPaymentIntent(object $intent, bool $succeeded): void
+    {
+        $metadata = $this->metadata($intent->metadata ?? null);
+        $orderId = (int) ($metadata['order_id'] ?? 0);
+        $paymentIntentId = (string) ($intent->id ?? '');
+        if ($orderId <= 0 || $paymentIntentId === '') {
+            return;
+        }
+
+        DB::transaction(function () use ($orderId, $intent, $paymentIntentId, $succeeded): void {
+            $order = Order::query()->lockForUpdate()->find($orderId);
+            if (! $order) {
+                return;
+            }
+
+            $pending = $order->transactions()
+                ->where('status', TransactionStatus::Pending->value)
+                ->where('type', TransactionType::AddonOneTime->value)
+                ->first();
+            if ($pending && $pending->stripe_id !== $paymentIntentId
+                && ! $order->transactions()->where('stripe_id', $paymentIntentId)->where('type', TransactionType::AddonOneTime->value)->exists()) {
+                $pending->forceFill(['stripe_id' => $paymentIntentId])->save();
+            }
+
+            if ($succeeded) {
+                $alreadyRecorded = $order->payments()->where('reference', $paymentIntentId)->where('status', 'confirmed')->exists();
+                if (! $alreadyRecorded) {
+                    $order->payments()->create([
+                        'amount' => Order::formatCents((int) ($intent->amount_received ?? $intent->amount ?? 0)),
+                        'currency' => strtoupper((string) ($intent->currency ?? $order->currency)),
+                        'payment_date' => now()->toDateString(),
+                        'method' => 'stripe',
+                        'reference' => $paymentIntentId,
+                        'notes' => 'Paid via Stripe PaymentIntent',
+                        'recorded_by' => $order->user_id,
+                        'status' => 'confirmed',
+                    ]);
+                }
+                $order->synchronizePaymentStatus();
+            }
+
+            $amount = (int) ($succeeded
+                ? ($intent->amount_received ?? $intent->amount ?? 0)
+                : ($intent->amount ?? 0));
+            $this->upsertTransaction(
+                $order,
+                $order->business_id,
+                TransactionType::AddonOneTime,
+                $paymentIntentId,
+                $amount,
+                (string) ($intent->currency ?? $order->currency),
+                $succeeded ? TransactionStatus::Succeeded : TransactionStatus::Failed,
+                $succeeded ? now() : null,
+                $this->stripeDetails([
+                    'payment_intent_id' => $paymentIntentId,
+                    'gross_amount' => $amount,
+                    'failure_code' => data_get($intent, 'last_payment_error.code'),
+                    'failure_message' => data_get($intent, 'last_payment_error.message'),
+                ]),
+            );
+        });
+    }
+
     public function handleOrderCheckoutSession(object $session, bool $failed = false, bool $expired = false): void
     {
         $metadata = $this->metadata($session->metadata ?? null);
