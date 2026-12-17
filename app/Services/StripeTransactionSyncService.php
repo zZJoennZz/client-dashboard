@@ -240,11 +240,10 @@ class StripeTransactionSyncService
                 'stripe_checkout_session_id' => $session->id ?? $locked->stripe_checkout_session_id,
                 'stripe_payment_intent_id' => $paymentIntentId ?: $locked->stripe_payment_intent_id,
                 'status' => $asyncFailure
-                    ? ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::Cancelled)
+                    ? ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::PendingPayment)
                     : ($isPaid
                         ? MemberAddonStatus::Active
                         : ($pricingType === AddonPricingType::Rfq ? MemberAddonStatus::Accepted : MemberAddonStatus::PendingPayment)),
-                ...($asyncFailure ? ['cancelled_at' => now()] : []),
             ])->save();
 
             if (in_array($pricingType, [AddonPricingType::MonthlyLockin, AddonPricingType::MonthlySetupFee], true)) {
@@ -421,7 +420,7 @@ class StripeTransactionSyncService
             }
 
             $membership->forceFill([
-                'status' => $succeeded ? 'active' : 'delinquent',
+                'status' => $membership->status === 'cancelled' ? 'cancelled' : ($succeeded ? 'active' : 'delinquent'),
                 'payment_status' => $succeeded ? 'paid' : 'past_due',
                 ...($succeeded && ($periodEnd = data_get($invoice, 'lines.data.0.period.end'))
                     ? ['end_date' => Carbon::createFromTimestamp((int) $periodEnd)]
