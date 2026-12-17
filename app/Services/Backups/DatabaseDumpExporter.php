@@ -4,6 +4,7 @@ namespace App\Services\Backups;
 
 use Illuminate\Database\Connection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Process\Process;
 
@@ -275,6 +276,20 @@ class DatabaseDumpExporter
         if (file_put_contents($optionFile, implode(PHP_EOL, $clientOptions).PHP_EOL, LOCK_EX) === false) {
             throw new BackupException('Could not create a protected database client configuration file.');
         }
+
+        if (app()->environment('local')) {
+            logger()->debug('MySQL dump option file created', [
+                'path' => $optionFile,
+                'exists' => is_file($optionFile),
+                'size' => filesize($optionFile),
+                'contents' => preg_replace(
+                    '/^password=.*$/m',
+                    'password="[REDACTED]"',
+                    file_get_contents($optionFile)
+                ),
+            ]);
+        }
+
         if (! @chmod($optionFile, 0600)) {
             @unlink($optionFile);
             throw new BackupException('The protected database client configuration file permissions could not be set.');
@@ -292,6 +307,27 @@ class DatabaseDumpExporter
                 (string) ($database['database'] ?? $connection->getDatabaseName()),
             ]);
             $process->setTimeout(3600);
+            Log::debug('MySQL dump process diagnostics', [
+                'binary' => $binary,
+                'option_file' => $optionFile,
+                'option_file_exists' => is_file($optionFile),
+                'option_file_size' => is_file($optionFile) ? filesize($optionFile) : null,
+                'destination' => $destination,
+                'destination_directory' => dirname($destination),
+                'destination_directory_exists' => is_dir(dirname($destination)),
+                'destination_directory_writable' => is_writable(dirname($destination)),
+                'working_directory' => getcwd(),
+                'php_binary' => PHP_BINARY,
+                'php_os_family' => PHP_OS_FAMILY,
+                'command' => $process->getCommandLine(),
+                'php_sapi' => PHP_SAPI,
+                'path' => getenv('PATH'),
+                'system_root' => getenv('SystemRoot'),
+                'windir' => getenv('WINDIR'),
+                'comspec' => getenv('ComSpec'),
+                'temp' => getenv('TEMP'),
+                'tmp' => getenv('TMP'),
+            ]);
             $process->run();
 
             if (! $process->isSuccessful() || ! is_file($destination) || filesize($destination) === 0) {
