@@ -9,6 +9,7 @@ use App\Enums\TransactionType;
 use App\Models\AddonProduct;
 use App\Models\Business;
 use App\Models\MemberAddon;
+use App\Models\Order;
 use App\Models\Membership;
 use App\Models\MembershipPlan;
 use App\Models\Transaction;
@@ -104,6 +105,17 @@ class AddonProductsAndTransactionsTest extends TestCase
             'stripe_id' => 'cs_addon_pending',
             'status' => TransactionStatus::Pending->value,
         ]);
+        $order = Order::query()->where('business_id', $business->id)->latest('id')->firstOrFail();
+        $this->assertSame('30.00', $order->total);
+        $this->assertSame('unpaid', $order->payment_status);
+        $this->assertSame($product->name, $order->items()->firstOrFail()->service_name);
+        $this->assertDatabaseHas('transactions', [
+            'transactionable_type' => Order::class,
+            'transactionable_id' => $order->id,
+            'stripe_id' => 'cs_addon_pending',
+            'type' => TransactionType::AddonOneTime->value,
+            'status' => TransactionStatus::Pending->value,
+        ]);
     }
 
     public function test_quote_request_can_be_quoted_and_accepted_by_an_active_member(): void
@@ -185,6 +197,87 @@ class AddonProductsAndTransactionsTest extends TestCase
             ->postJson(route('dashboard.member-addons.accept', $memberAddonId))
             ->assertOk()
             ->assertJsonPath('url', 'https://checkout.stripe.test/session/cs_rfq_retry');
+    }
+
+
+    public function test_addon_order_payment_sync_handles_success_failure_and_expiration_idempotently(): void
+    {
+        $business = Business::factory()->create();
+        $user = User::factory()->create();
+        $sync = app(StripeTransactionSyncService::class);
+
+        $paidOrder = Order::factory()->create([
+            'business_id' => $business->id,
+            'user_id' => $user->id,
+            'subtotal' => '30.00',
+            'total' => '30.00',
+            'stripe_checkout_session_id' => 'cs_order_paid',
+        ]);
+        $paidOrder->transactions()->create([
+            'member_id' => $business->id,
+            'type' => TransactionType::AddonOneTime,
+            'stripe_id' => 'cs_order_paid',
+            'amount' => '30.00',
+            'currency' => 'USD',
+            'status' => TransactionStatus::Pending,
+        ]);
+        $paidSession = (object) [
+            'id' => 'cs_order_paid',
+            'payment_status' => 'paid',
+            'payment_intent' => 'pi_order_paid',
+            'amount_total' => 3000,
+            'currency' => 'usd',
+            'metadata' => ['order_id' => (string) $paidOrder->id],
+        ];
+        $sync->handleOrderCheckoutSession($paidSession);
+        $sync->handleOrderCheckoutSession($paidSession);
+
+        $this->assertSame('paid', $paidOrder->fresh()->payment_status);
+        $this->assertSame(1, $paidOrder->payments()->where('reference', 'pi_order_paid')->count());
+        $this->assertDatabaseHas('transactions', [
+            'transactionable_type' => Order::class,
+            'transactionable_id' => $paidOrder->id,
+            'stripe_id' => 'pi_order_paid',
+            'status' => TransactionStatus::Succeeded->value,
+        ]);
+        $this->assertSame(1, $paidOrder->transactions()->where('status', TransactionStatus::Succeeded->value)->count());
+
+        foreach ([
+            ['id' => 'cs_order_failed', 'failed' => true, 'expired' => false],
+            ['id' => 'cs_order_expired', 'failed' => false, 'expired' => true],
+        ] as $scenario) {
+            $order = Order::factory()->create([
+                'business_id' => $business->id,
+                'user_id' => $user->id,
+                'subtotal' => '30.00',
+                'total' => '30.00',
+                'stripe_checkout_session_id' => $scenario['id'],
+            ]);
+            $order->transactions()->create([
+                'member_id' => $business->id,
+                'type' => TransactionType::AddonOneTime,
+                'stripe_id' => $scenario['id'],
+                'amount' => '30.00',
+                'currency' => 'USD',
+                'status' => TransactionStatus::Pending,
+            ]);
+
+            $sync->handleOrderCheckoutSession((object) [
+                'id' => $scenario['id'],
+                'payment_status' => 'unpaid',
+                'amount_total' => 3000,
+                'currency' => 'usd',
+                'metadata' => ['order_id' => (string) $order->id],
+            ], $scenario['failed'], $scenario['expired']);
+
+            $this->assertDatabaseHas('transactions', [
+                'transactionable_type' => Order::class,
+                'transactionable_id' => $order->id,
+                'stripe_id' => $scenario['id'],
+                'status' => TransactionStatus::Failed->value,
+            ]);
+            $this->assertSame('unpaid', $order->fresh()->payment_status);
+        }
     }
 
     public function test_monthly_addon_cancellation_is_blocked_until_lock_in_expires(): void
